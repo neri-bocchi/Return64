@@ -245,3 +245,8 @@ Version 2 ROMs are still read. Version 1 ROMs (R64Script) are rejected with a cl
 - Music tracker or `note` sequencer.
 - Package the player as an APK (WebView or Capacitor) or as an installable PWA.
 - Native port of the emulator (C + SDL) that reads the same `.r64`.
+
+## License
+
+Return64 is released under the [MIT License](LICENSE).
+The embedded Lua 5.3.6 sources in `native/lua/` keep their own MIT license (see `native/lua/LICENSE.txt`).
