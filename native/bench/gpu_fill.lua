@@ -1,4 +1,5 @@
 -- title: Bench: GPU fill
+-- colors: palette
 -- For r64n bench: planes that cover the whole screen, one behind the other (back to front, so
 -- none is rejected by depth). Each plane costs few cycles and 2 triangles, but paints
 -- 300,000 pixels: measures whether the spec puts a limit on fill.

@@ -19,11 +19,11 @@ local TIME = 60            -- seconds per level
 
 -- box kinds: color, inverse mass of each point (smaller = heavier)
 local KINDS = {
-  wood    = {c = BROWN, edge = rgb(1, 0, 0), w = 1.0},
+  wood    = {c = BROWN, edge = rgb(85, 0, 0), w = 1.0},
   plank   = {c = ORANGE, edge = BROWN, w = 1.2},
-  stone   = {c = GRAY, edge = rgb(1, 1, 1), w = 0.3},
+  stone   = {c = GRAY, edge = rgb(85, 85, 85), w = 0.3},
   red     = {c = RED, edge = YELLOW, w = 1.0},
-  base    = {c = rgb(1, 1, 2), edge = rgb(0, 0, 1), w = 0},   -- fixed: it never moves
+  base    = {c = rgb(85, 85, 170), edge = rgb(0, 0, 85), w = 0},   -- fixed: it never moves
 }
 
 -- levels: {x of the center, y of the base, width, height, kind}
@@ -273,14 +273,14 @@ function buildScenery()   -- declared above (init uses it)
     local x0 = -26 + i * 4
     for j = 0, 10 do
       local z0 = -12 + j * 4
-      local col = j < 8 and rgb(2, 1, 0) or DGREEN
+      local col = j < 8 and rgb(170, 85, 0) or DGREEN
       quad(t, {x0, 0, z0}, {x0, 0, z0 + 4}, {x0 + 4, 0, z0 + 4}, {x0 + 4, 0, z0}, col)
     end
   end
   -- background buildings
   for i = 0, 9 do
     local h, x, z = 6 + (i * 7) % 9, -14 + i * 5, 34 + (i % 3) * 2
-    block(t, x, 0, z, x + 4, h, z + 3, (i % 2 == 0) and LGRAY or rgb(2, 2, 3))
+    block(t, x, 0, z, x + 4, h, z + 3, (i % 2 == 0) and LGRAY or rgb(170, 170, 255))
   end
   -- the crane: tower, jib and counterweight
   block(t, -3.35, 0, 0.85, -2.65, 14.5, 1.55, YELLOW)
@@ -334,9 +334,9 @@ local function drawWorld()
   if hooked then glLine(rope[SEGS].x, rope[SEGS].y, z, ball.x, ball.y, z, BLACK) end
   box3d(rope[SEGS].x, rope[SEGS].y, 0, 0.25, 0.25, 0.25, DGREEN)
   -- ball and its shadow
-  glPush() glMove(ball.x, ball.y, 0) glSize(RADIUS * 2) glSphere(rgb(1, 1, 1)) glPop()
+  glPush() glMove(ball.x, ball.y, 0) glSize(RADIUS * 2) glSphere(rgb(85, 85, 85)) glPop()
   local s = max(0.2, 1.3 - ball.y * 0.08)
-  glPush() glMove(ball.x, 0.02, 0) glSize(s, 1, s * 0.8) glPlane(rgb(1, 0, 0)) glPop()
+  glPush() glMove(ball.x, 0.02, 0) glSize(s, 1, s * 0.8) glPlane(rgb(85, 0, 0)) glPop()
   for _, p in ipairs(dust) do box3d(p.x, p.y, p.z, 0.15, 0.15, 0.15, p.c) end
 end
 

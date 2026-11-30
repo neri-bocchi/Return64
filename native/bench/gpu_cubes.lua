@@ -1,4 +1,5 @@
 -- title: Bench: GPU loose cubes
+-- colors: palette
 -- For r64n bench: thousands of small primitives (glCube), each with its glPush/glMove/glTurn/glPop.
 -- It is the small-mesh path that the OpenGL renderer batches. The CPU limits it (each call costs cycles).
 function draw()

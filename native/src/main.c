@@ -1,7 +1,8 @@
 /* Return64 Native - command line and platform (SDL2).
  *
  *   r64n build game.lua [-o game.r64] [--img folder] [--source]
- *                                    builds a v4 cartridge with R64 ASM (or v3 with the code, to edit it)
+ *                                    builds a v6 cartridge with R64 ASM (or v5 with the code, to edit it);
+ *                                    v4/v3 if the source has "-- colors: palette" (the 64-color palette)
  *   r64n dump  game.r64|game.lua     disassembles the R64 ASM
  *   r64n run   game.r64|game.lua [--hz N] [--scale K] [--fullscreen] [--software] [--no-sound]   opens the console
  *              [--meters] [--strict]   (F3 shows or hides the CPU and GPU bars)
@@ -54,7 +55,8 @@ static void usage(void) {
          "  r64n bench [a.lua ...] [--software] [--frames N] [--seconds S]   measures the console at its limit (bench/*.lua)\n\n"
          "The PNGs in the folder with the same name as the game (game/*.png) are included automatically.\n"
          "Cartridges carry R64 ASM, without the source code (they run here and in the web version).\n"
-         "With --source a v3 cartridge with the code is built, which the web IDE can edit.\n"
+         "With --source a v5 cartridge with the code is built, which the web IDE can edit.\n"
+         "Colors are 0xRRGGBBAA; a source with the line \"-- colors: palette\" uses the old 64-color palette (v4/v3).\n"
          "If a frame goes over the CPU or GPU budget the game slows down and a warning is printed;\n"
          "with --strict, instead, it is an error that reports the line (to test before publishing).\n", R64N_VERSION, CPU_HZ, SCREEN_W, SCREEN_H);
 }
@@ -584,10 +586,19 @@ static int cmd_build(int argc, char **argv) {
     int nf, ni; r64_info(p, &nf, &ni);
     if (r64_save(p, &cart.obj, &cart.objlen)) { fprintf(stderr, "out of memory\n"); r64_free(p); cart_free(&cart); return 1; }
     r64_free(p);
-    snprintf(info, sizeof info, "v4, R64 ASM: %d functions, %d instructions, %zu bytes", nf, ni, cart.objlen);
-  } else snprintf(info, sizeof info, "v3 with the source code, %zu bytes", cart.srclen);
+    snprintf(info, sizeof info, "v%d, R64 ASM: %d functions, %d instructions, %zu bytes", cart.rgba ? 6 : 4, nf, ni, cart.objlen);
+  } else snprintf(info, sizeof info, "v%d with the source code, %zu bytes", cart.rgba ? 5 : 3, cart.srclen);
   if (cart_save(&cart, outp, err, sizeof err)) { fprintf(stderr, "%s\n", err); cart_free(&cart); return 1; }
-  printf("OK  %s  \"%s\"  %dx%d at %d fps, %s, %d images\n", outp, cart.title, cart.w, cart.h, cart.fps, info, cart.nimages);
+  printf("OK  %s  \"%s\"  %dx%d at %d fps, %s, %d images, %s colors\n", outp, cart.title, cart.w, cart.h, cart.fps, info, cart.nimages,
+         cart.rgba ? "RGBA" : "palette");
+  FILE *rf = fopen(outp, "rb");
+  if (rf) {
+    fseek(rf, 0, SEEK_END); long size = ftell(rf); fclose(rf);
+    if (size > (long)ROM_MAX_BYTES) {
+      fprintf(stderr, "the ROM is %.1f MB, over the limit of %u MB: it would not load\n", size / 1048576.0, ROM_MAX_BYTES >> 20);
+      remove(outp); cart_free(&cart); return 1;
+    }
+  }
   cart_free(&cart);
   return 0;
 }

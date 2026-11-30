@@ -208,7 +208,32 @@ static void set_error(Console *c, const char *msg) {
 /* ================= helpers for the functions ================= */
 static float fnum(lua_State *L, int i, double d) { return (float)luaL_optnumber(L, i, d); }
 static int inum(lua_State *L, int i, int d) { return lua_isnoneornil(L, i) ? d : (int)floor(luaL_checknumber(L, i)); }
-static int color(lua_State *L, int i, int d) { return inum(L, i, d) & 63; }
+/* ---- colors: the cartridge's mode decides what a color argument means (see r64n.h) ----
+ * LEGACY (v2-v4): palette index (floor, & 63). RGBA (v5/v6): 0xRRGGBBAA, floor and modulo 2^32 (negative
+ * numbers wrap around, like JavaScript's >>> 0). Everything becomes a pixel for the GPU. */
+static uint32_t rgba_num(lua_State *L, int i) {
+  if (lua_isinteger(L, i)) return (uint32_t)lua_tointeger(L, i);
+  double d = floor(lua_tonumber(L, i));
+  if (!isfinite(d)) return 0;
+  d = fmod(d, 4294967296.0);
+  if (d < 0) d += 4294967296.0;
+  return (uint32_t)d;
+}
+/* RGBA: a value that is not a number (nil, strings) or NaN gives the call's default (a palette color);
+ * +-inf gives 0 */
+static uint32_t rgba_at(lua_State *L, int i, uint32_t def) {
+  if (lua_type(L, i) != LUA_TNUMBER) return def;
+  if (!lua_isinteger(L, i) && lua_tonumber(L, i) != lua_tonumber(L, i)) return def;
+  return px_from_rgba(rgba_num(L, i));
+}
+/* color argument i: dl is the default palette index of a palette cartridge (as before color v2), dr the one of
+ * an RGBA cartridge (the same as the web version's) */
+static uint32_t color2(lua_State *L, int i, int dl, int dr) {
+  Console *c = CON(L);
+  if (!c->cart->rgba) return lua_isnoneornil(L, i) ? c->gpu.pal32[dl] : c->gpu.pal32[(int)floor(luaL_checknumber(L, i)) & 63];
+  return rgba_at(L, i, c->gpu.pal32[dr]);
+}
+static uint32_t color(lua_State *L, int i, int d) { return color2(L, i, d, d); }
 
 /* image by name ("hero") or by id (1, 2, ...) */
 static int img_id(lua_State *L, int i) {
@@ -345,20 +370,29 @@ static int f_loaddata(lua_State *L) {
 
 /* ================= 2D ================= */
 static int f_cls(lua_State *L) { gpu_cls(&CON(L)->gpu, color(L, 1, 0)); return 0; }
-static int f_pset(lua_State *L) { gpu_pset(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), color(L, 3, 63)); return 0; }
-static int f_pget(lua_State *L) { lua_pushinteger(L, gpu_pget(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0))); return 1; }
-static int f_line(lua_State *L) { gpu_line(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), fnum(L, 3, 0), fnum(L, 4, 0), color(L, 5, 63)); return 0; }
-static int f_rect(lua_State *L) { gpu_rect(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), fnum(L, 3, 0), fnum(L, 4, 0), color(L, 5, 63), 0); return 0; }
-static int f_rectf(lua_State *L) { gpu_rect(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), fnum(L, 3, 0), fnum(L, 4, 0), color(L, 5, 63), 1); return 0; }
-static int f_circ(lua_State *L) { gpu_circ(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), fnum(L, 3, 0), color(L, 4, 63), 0); return 0; }
-static int f_circf(lua_State *L) { gpu_circ(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), fnum(L, 3, 0), color(L, 4, 63), 1); return 0; }
-static int f_tri(lua_State *L) { gpu_tri2d(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), fnum(L, 3, 0), fnum(L, 4, 0), fnum(L, 5, 0), fnum(L, 6, 0), color(L, 7, 63)); return 0; }
+static int f_pset(lua_State *L) { gpu_pset(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), color2(L, 3, 63, 0)); return 0; }
+/* pget: LEGACY the nearest palette index (0 outside the screen); RGBA 0xRRGGBBFF (0 outside the screen) */
+static int f_pget(lua_State *L) {
+  Console *c = CON(L);
+  uint32_t v = gpu_pget(&c->gpu, fnum(L, 1, 0), fnum(L, 2, 0));
+  if (c->cart->rgba) { lua_pushinteger(L, v ? (lua_Integer)px_to_rgba(v | 0xff000000u) : 0); return 1; }
+  int r = v & 255, gg = (v >> 8) & 255, b = (v >> 16) & 255;
+  lua_pushinteger(L, ((r + 42) / 85 << 4) | ((gg + 42) / 85 << 2) | ((b + 42) / 85));
+  return 1;
+}
+static int f_line(lua_State *L) { gpu_line(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), fnum(L, 3, 0), fnum(L, 4, 0), color2(L, 5, 63, 0)); return 0; }
+static int f_rect(lua_State *L) { gpu_rect(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), fnum(L, 3, 0), fnum(L, 4, 0), color2(L, 5, 63, 0), 0); return 0; }
+static int f_rectf(lua_State *L) { gpu_rect(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), fnum(L, 3, 0), fnum(L, 4, 0), color2(L, 5, 63, 0), 1); return 0; }
+static int f_circ(lua_State *L) { gpu_circ(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), fnum(L, 3, 0), color2(L, 4, 63, 0), 0); return 0; }
+static int f_circf(lua_State *L) { gpu_circ(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), fnum(L, 3, 0), color2(L, 4, 63, 0), 1); return 0; }
+static int f_tri(lua_State *L) { gpu_tri2d(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), fnum(L, 3, 0), fnum(L, 4, 0), fnum(L, 5, 0), fnum(L, 6, 0), color2(L, 7, 63, 0)); return 0; }
 static int f_text(lua_State *L) {
   float x = fnum(L, 2, 0), y = fnum(L, 3, 0);
-  int c = lua_isnoneornil(L, 4) ? -1 : color(L, 4, 63), k = inum(L, 5, 0);
+  int tint = !lua_isnoneornil(L, 4), k = inum(L, 5, 0);
+  uint32_t c = color(L, 4, 63);
   lua_settop(L, 1);
   const char *s = luaL_tolstring(L, 1, NULL);   /* pushes the text: the other arguments were already read */
-  lua_pushinteger(L, gpu_text(&CON(L)->gpu, s, x, y, c, k));
+  lua_pushinteger(L, gpu_text(&CON(L)->gpu, s, x, y, c, tint, k));
   return 1;
 }
 /* font("letters", width, height, [first=32], [gap=1], [mono=false])  or  font() to go back to the console's */
@@ -368,7 +402,17 @@ static int f_font(lua_State *L) {
   GPUCHK(gpu_font(&CON(L)->gpu, id, inum(L, 2, 8), inum(L, 3, 8), inum(L, 4, 32), inum(L, 5, 1), lua_toboolean(L, 6), err));
   return 0;
 }
+/* rgb(r, g, b, [a]): LEGACY channels 0-3 -> palette index (a is ignored); RGBA channels 0-255 -> 0xRRGGBBAA */
+static double chan(lua_State *L, int i, double d) {
+  double v = lua_isnoneornil(L, i) ? d : floor(luaL_checknumber(L, i));
+  return v > 0 ? (v < 255 ? v : 255) : 0;     /* NaN -> 0 */
+}
 static int f_rgb(lua_State *L) {
+  if (CON(L)->cart->rgba) {
+    lua_Integer r = (lua_Integer)chan(L, 1, 0), g = (lua_Integer)chan(L, 2, 0), b = (lua_Integer)chan(L, 3, 0), a = (lua_Integer)chan(L, 4, 255);
+    lua_pushinteger(L, (r << 24) | (g << 16) | (b << 8) | a);
+    return 1;
+  }
   int r = inum(L, 1, 0), g = inum(L, 2, 0), b = inum(L, 3, 0);
   #define C3(v) ((v) < 0 ? 0 : (v) > 3 ? 3 : (v))
   lua_pushinteger(L, (C3(r) << 4) | (C3(g) << 2) | C3(b));
@@ -380,23 +424,32 @@ static int f_sprdef(lua_State *L) {
   if (id < 0 || id > 255) return luaL_error(L, "sprite id out of range (0-255)");
   if (w < 1 || w > 128) return luaL_error(L, "invalid sprite width");
   size_t n; const char *data = luaL_checklstring(L, 3, &n);
-  uint8_t *px = malloc(n + 1); size_t k = 0;
+  uint32_t *px = malloc(sizeof(uint32_t) * (n + 1)); size_t k = 0;
   for (size_t i = 0; i < n; i++) {
     char ch = data[i];
     if (isspace((unsigned char)ch)) continue;
-    if (ch == '.') { px[k++] = TRANSPARENT; continue; }
+    if (ch == '.') { px[k++] = 0; continue; }
     int v = isdigit((unsigned char)ch) ? ch - '0' : (ch >= 'a' && ch <= 'f') ? ch - 'a' + 10 : (ch >= 'A' && ch <= 'F') ? ch - 'A' + 10 : -1;
     if (v < 0) { free(px); return luaL_error(L, "sprdef: invalid character '%c' (use 0-9, a-f or .)", ch); }
-    int col = v;
-    if (lua_istable(L, 4)) { lua_rawgeti(L, 4, v + 1); col = lua_isnumber(L, -1) ? ((int)lua_tointeger(L, -1) & 63) : TRANSPARENT; lua_pop(L, 1); }
-    px[k++] = (uint8_t)col;
+    /* without a table: the color value v (palette index v; in RGBA 0x0000000v). With a table: its entries in the
+     * cartridge's color mode (not a number = transparent). Fully transparent pixels are stored as 0 */
+    uint32_t col = c->cart->rgba ? px_from_rgba((uint32_t)v) : c->gpu.pal32[v];
+    if (lua_istable(L, 4)) {
+      lua_rawgeti(L, 4, v + 1);
+      if (c->cart->rgba ? lua_type(L, -1) != LUA_TNUMBER : !lua_isnumber(L, -1)) col = 0;
+      else if (c->cart->rgba) col = px_from_rgba(rgba_num(L, -1));
+      else col = c->gpu.pal32[(int)lua_tointeger(L, -1) & 63];
+      lua_pop(L, 1);
+    }
+    px[k++] = col >> 24 ? col : 0;
   }
   if (k % (size_t)w) { free(px); return luaL_error(L, "sprdef: %d pixels is not a multiple of the width %d", (int)k, w); }
   if (k / (size_t)w > 128) { free(px); return luaL_error(L, "sprite too tall"); }
   if (c->sprite_px[id] && c->gpu.hw) c->gpu.hw->forget(&c->gpu, c->sprite_px[id]);
-  free(c->sprite_px[id]);
-  c->sprite_px[id] = px;
-  c->sprites[id].w = c->sprites[id].cw = w; c->sprites[id].h = c->sprites[id].ch = (int)(k / (size_t)w); c->sprites[id].px = px;
+  free(c->sprite_px[id]); free(c->sprite_idx[id]);
+  c->sprite_px[id] = px; c->sprite_idx[id] = gpu_palette_index(px, k);
+  c->sprites[id].w = c->sprites[id].cw = w; c->sprites[id].h = c->sprites[id].ch = (int)(k / (size_t)w);
+  c->sprites[id].px = px; c->sprites[id].idx = c->sprite_idx[id];
   return 0;
 }
 static const GpuImage *sprite(lua_State *L, int i) {
@@ -439,7 +492,16 @@ static int f_glLight(lua_State *L) { gpu_light(&CON(L)->gpu, fnum(L, 1, 0), fnum
 static int f_glAmbient(lua_State *L) { float a = fnum(L, 1, 0.35); CON(L)->gpu.ambient = a < 0 ? 0 : a > 1 ? 1 : a; return 0; }
 static int f_glLit(lua_State *L) { CON(L)->gpu.lighting = lua_toboolean(L, 1); return 0; }
 static int f_glCull(lua_State *L) { CON(L)->gpu.culling = lua_toboolean(L, 1); return 0; }
-static int f_glFog(lua_State *L) { gpu_fog(&CON(L)->gpu, fnum(L, 1, 10), fnum(L, 2, 40), lua_isnoneornil(L, 3) ? -1 : inum(L, 3, -1)); return 0; }
+/* glFog(near, far, c): a negative c (or none) turns the fog off, in both modes; only the RGB of c is used */
+static int f_glFog(lua_State *L) {
+  Console *c = CON(L);
+  float n = fnum(L, 1, 10), f = fnum(L, 2, 40);
+  if (lua_isnoneornil(L, 3)) { gpu_fog(&c->gpu, n, f, 0, 0); return 0; }
+  if (!c->cart->rgba) { int v = inum(L, 3, -1); gpu_fog(&c->gpu, n, f, v >= 0, c->gpu.pal32[v & 63]); return 0; }
+  int on = lua_isinteger(L, 3) ? lua_tointeger(L, 3) >= 0 : !(floor(luaL_checknumber(L, 3)) < 0);
+  gpu_fog(&c->gpu, n, f, on, px_from_rgba(rgba_num(L, 3)));
+  return 0;
+}
 static int f_glIdent(lua_State *L) { gpu_ident(&CON(L)->gpu); return 0; }
 static int f_glPush(lua_State *L) { if (gpu_mpush(&CON(L)->gpu)) return luaL_error(L, "matrix stack full (too many glPush without glPop)"); return 0; }
 static int f_glPop(lua_State *L) { gpu_mpop(&CON(L)->gpu); return 0; }
@@ -456,10 +518,10 @@ static int f_glTri(lua_State *L) { float v[9]; for (int i = 0; i < 9; i++) v[i] 
 static int f_glTriT(lua_State *L) {
   float v[9], uv[6];
   for (int k = 0; k < 3; k++) { for (int j = 0; j < 3; j++) v[k * 3 + j] = fnum(L, k * 5 + j + 1, 0); uv[k * 2] = fnum(L, k * 5 + 4, 0); uv[k * 2 + 1] = fnum(L, k * 5 + 5, 0); }
-  gpu_tri3(&CON(L)->gpu, v, 63, uv);
+  gpu_tri3(&CON(L)->gpu, v, CON(L)->gpu.pal32[63], uv);
   return 0;
 }
-static int f_glLine(lua_State *L) { gpu_line3(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), fnum(L, 3, 0), fnum(L, 4, 0), fnum(L, 5, 0), fnum(L, 6, 0), color(L, 7, 63)); return 0; }
+static int f_glLine(lua_State *L) { gpu_line3(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 0), fnum(L, 3, 0), fnum(L, 4, 0), fnum(L, 5, 0), fnum(L, 6, 0), color2(L, 7, 63, 0)); return 0; }
 static int f_glSpr(lua_State *L) {
   const GpuImage *s = sprite(L, 1);
   if (s) gpu_billboard(&CON(L)->gpu, s, 0, 0, s->w, s->h, fnum(L, 2, 0), fnum(L, 3, 0), fnum(L, 4, 0), fnum(L, 5, 1));
@@ -481,20 +543,21 @@ static int f_glMkMesh(lua_State *L) {
   int nt = (int)(n / 10);
   if (nt > MAX_MESH_TRIS) return luaL_error(L, "glMkMesh: too many triangles (max %d)", MAX_MESH_TRIS);
   if (c->nmeshes >= MAX_MESHES) return luaL_error(L, "glMkMesh: too many meshes (max %d)", MAX_MESHES);
-  size_t bytes = MESH_BYTES(nt, lua_istable(L, 2));
+  size_t bytes = MESH_BYTES(nt, lua_istable(L, 2), c->cart->rgba);
   if (c->vram_used + bytes > VRAM_LIMIT) {
     char m[160];
     snprintf(m, sizeof m, "glMkMesh: out of VRAM (%.1f of %u MB used, the mesh needs %.1f MB)", c->vram_used / 1048576.0, VRAM_LIMIT >> 20, bytes / 1048576.0);
     return luaL_error(L, "%s", m);
   }
   UserMesh *m = &c->meshes[c->nmeshes];
-  m->n = nt; m->t = malloc(sizeof(float) * 9 * nt); m->cols = malloc((size_t)nt); m->uv = NULL; m->img = 0;
+  m->n = nt; m->t = malloc(sizeof(float) * 9 * nt); m->cols = malloc(sizeof(uint32_t) * (size_t)nt); m->uv = NULL; m->img = 0;
   for (int i = 0; i < nt; i++) {
     for (int j = 0; j < 10; j++) {
       lua_rawgeti(L, 1, i * 10 + j + 1);
       double v = lua_tonumber(L, -1);
+      if (j < 9) m->t[i * 9 + j] = (float)v;
+      else m->cols[i] = c->cart->rgba ? rgba_at(L, -1, c->gpu.pal32[63]) : c->gpu.pal32[(int)v & 63];
       lua_pop(L, 1);
-      if (j < 9) m->t[i * 9 + j] = (float)v; else m->cols[i] = (uint8_t)((int)v & 63);
     }
   }
   if (lua_istable(L, 2)) {
@@ -516,7 +579,7 @@ static int f_glMesh(lua_State *L) {
   Gpu *g = &c->gpu;
   int on = g->tex_on, rx = g->trx, ry = g->try_, rw = g->trw, rh = g->trh, p2 = g->tpow2; const GpuImage *tx = g->tex; float ru = g->tru, rv = g->trv;
   if (m->img) { char err[160]; gpu_texture(g, m->img, 0, err); }
-  if (lua_isnumber(L, 2)) gpu_draw(g, m->t, m->uv, m->n, color(L, 2, 63), NULL);
+  if (c->cart->rgba ? lua_type(L, 2) == LUA_TNUMBER : lua_isnumber(L, 2)) gpu_draw(g, m->t, m->uv, m->n, color2(L, 2, 63, 0), NULL);
   else gpu_draw(g, m->t, m->uv, m->n, 0, m->cols);
   if (m->img) { g->tex_on = on; g->tex = tx; g->trx = rx; g->try_ = ry; g->trw = rw; g->trh = rh; g->tpow2 = p2; g->tru = ru; g->trv = rv; }
   return 0;
@@ -551,7 +614,7 @@ static int f_glModel(lua_State *L) {
     else if (has_height) scale = mo->size[1] > 0 ? height / mo->size[1] : 1;
   } else if (!lua_isnoneornil(L, 2)) return luaL_error(L, "glModel: the options go in a table, for example {height = 1.8}");
   if (c->nmeshes + mo->frames > MAX_MESHES) return luaL_error(L, "glModel: too many meshes (max %d)", MAX_MESHES);
-  size_t bytes = MESH_BYTES(mo->nt, mo->uv != NULL) * (size_t)mo->frames;
+  size_t bytes = MESH_BYTES(mo->nt, mo->uv != NULL, c->cart->rgba) * (size_t)mo->frames;
   if (c->vram_used + bytes > VRAM_LIMIT) {
     char m[160];
     snprintf(m, sizeof m, "glModel: out of VRAM (%.1f of %u MB used, the model needs %.1f MB)", c->vram_used / 1048576.0, VRAM_LIMIT >> 20, bytes / 1048576.0);
@@ -565,7 +628,8 @@ static int f_glModel(lua_State *L) {
     m->n = mo->nt; m->img = img;
     m->t = malloc(sizeof(float) * 9 * (size_t)mo->nt);
     model_frame(mo, f, scale, rotate, m->t);
-    m->cols = malloc((size_t)mo->nt); memcpy(m->cols, mo->cols, (size_t)mo->nt);
+    m->cols = malloc(sizeof(uint32_t) * (size_t)mo->nt);   /* the model's palette colors */
+    for (int k = 0; k < mo->nt; k++) m->cols[k] = c->gpu.pal32[mo->cols[k] & 63];
     m->uv = NULL;
     if (mo->uv) { m->uv = malloc(sizeof(float) * 6 * (size_t)mo->nt); for (int k = 0; k < mo->nt * 6; k++) m->uv[k] = mo->uv[k] / 65535.0f; }
   }
@@ -682,7 +746,10 @@ static const luaL_Reg NATIVES[] = {
   {NULL, NULL}
 };
 static const struct { const char *n; int v; } CONSTS[] = {
-  {"LEFT", 0}, {"RIGHT", 1}, {"UP", 2}, {"DOWN", 3}, {"BTN_A", 4}, {"BTN_B", 5}, {"BTN_X", 6}, {"BTN_Y", 7}, {"START", 8},
+  {"LEFT", 0}, {"RIGHT", 1}, {"UP", 2}, {"DOWN", 3}, {"BTN_A", 4}, {"BTN_B", 5}, {"BTN_X", 6}, {"BTN_Y", 7}, {"START", 8}, {NULL, 0}
+};
+/* color constants: palette indices (LEGACY) or the same color as 0xRRGGBBAA (RGBA, which also has TRANSPARENT) */
+static const struct { const char *n; int v; } COLORS[] = {
   {"BLACK", 0}, {"DBLUE", 2}, {"BLUE", 3}, {"DGREEN", 8}, {"TEAL", 10}, {"SKY", 27}, {"GREEN", 12}, {"LIME", 44},
   {"CYAN", 15}, {"DRED", 32}, {"PURPLE", 34}, {"BROWN", 36}, {"GRAY", 21}, {"LGRAY", 42}, {"RED", 48},
   {"MAGENTA", 51}, {"ORANGE", 56}, {"PINK", 58}, {"YELLOW", 60}, {"CREAM", 62}, {"WHITE", 63}, {NULL, 0}
@@ -817,25 +884,27 @@ int console_init(Console *c, Cart *cart, uint32_t hz, const char *save_path) {
   c->budget = hz / (uint32_t)cart->fps;
   c->mem_limit = RAM_LIMIT;
   gpu_init(&c->gpu, cart->w, cart->h);
-  /* images to VRAM */
+  c->gpu.rgba = cart->rgba;
+  /* images to VRAM (they take 1 byte per pixel with the palette, 4 in RGBA; in memory they are always pixels) */
   size_t total = 0;
   for (int i = 0; i < cart->nimages; i++) total += (size_t)cart->images[i].w * cart->images[i].h;
-  if (total > VRAM_LIMIT) {
-    snprintf(c->errmsg, sizeof c->errmsg, "the images do not fit in VRAM (%.1f of %u MB)", total / 1048576.0, VRAM_LIMIT >> 20);
+  size_t bytes = IMG_BYTES(total, cart->rgba);
+  if (bytes > VRAM_LIMIT) {
+    snprintf(c->errmsg, sizeof c->errmsg, "the images do not fit in VRAM (%.1f of %u MB)", bytes / 1048576.0, VRAM_LIMIT >> 20);
     c->error = 1; return -1;
   }
-  c->vram = calloc(total ? total : 1, 1);
-  c->vram_used = total;
+  c->vram = calloc(total ? total : 1, sizeof(uint32_t));
+  c->vram_used = bytes;
   Image imgs[MAX_IMAGES];
   size_t off = 0;
   for (int i = 0; i < cart->nimages; i++) {
     size_t n = (size_t)cart->images[i].w * cart->images[i].h;
-    memcpy(c->vram + off, cart->images[i].px, n);
+    memcpy(c->vram + off, cart->images[i].px, n * sizeof(uint32_t));
     imgs[i] = cart->images[i]; imgs[i].px = c->vram + off;
     off += n;
   }
   gpu_set_images(&c->gpu, imgs, cart->nimages);
-  gpu_cls(&c->gpu, 0);
+  gpu_cls(&c->gpu, c->gpu.pal32[0]);
   if (save_path) snprintf(c->save_path, sizeof c->save_path, "%s", save_path);
 
   lua_State *L = lua_newstate(l_alloc, c);
@@ -845,6 +914,11 @@ int console_init(Console *c, Cart *cart, uint32_t hz, const char *save_path) {
   open_libs(L);
   install_bios(c, L);
   for (int i = 0; CONSTS[i].n; i++) { lua_pushinteger(L, CONSTS[i].v); lua_setglobal(L, CONSTS[i].n); }
+  for (int i = 0; COLORS[i].n; i++) {
+    lua_pushinteger(L, cart->rgba ? (lua_Integer)px_to_rgba(c->gpu.pal32[COLORS[i].v]) : COLORS[i].v);
+    lua_setglobal(L, COLORS[i].n);
+  }
+  if (cart->rgba) { lua_pushinteger(L, 0); lua_setglobal(L, "TRANSPARENT"); }
   lua_pushinteger(L, cart->w); lua_setglobal(L, "SW");
   lua_pushinteger(L, cart->h); lua_setglobal(L, "SH");
 
@@ -907,7 +981,7 @@ void console_free(Console *c) {
     for (unsigned i = 0; i <= c->cmap_mask; i++) if (m[i].p) { free(m[i].len); free(m[i].run); }
   }
   free(c->cmap);
-  for (int i = 0; i < 256; i++) free(c->sprite_px[i]);
+  for (int i = 0; i < 256; i++) { free(c->sprite_px[i]); free(c->sprite_idx[i]); }
   for (int i = 0; i < c->nmeshes; i++) { free(c->meshes[i].t); free(c->meshes[i].uv); free(c->meshes[i].cols); }
   free(c->vram);
   gpu_free(&c->gpu);
@@ -964,15 +1038,17 @@ void console_draw_meters(Console *c) {
   int x0 = g->w - bw - 34 * k - pad, y0 = pad;
   double v[2] = { (double)c->last_frame_used / c->budget, (double)c->last_frame_tris / GPU_TRIS_FRAME };
   const char *name[2] = { "CPU", "GPU" };
-  gpu_rect(g, (float)(x0 - pad), 0, (float)(g->w - x0 + pad), (float)(2 * lh + 2 * pad), 0, 1);
+  const uint32_t *P = g->pal32;
+  gpu_rect(g, (float)(x0 - pad), 0, (float)(g->w - x0 + pad), (float)(2 * lh + 2 * pad), P[0], 1);
   for (int i = 0; i < 2; i++) {
-    int y = y0 + i * lh, col = v[i] > 1 ? 48 : v[i] > 0.8 ? 60 : 12;
+    int y = y0 + i * lh;
+    uint32_t col = P[v[i] > 1 ? 48 : v[i] > 0.8 ? 60 : 12];
     char t[16]; snprintf(t, sizeof t, "%3.0f%%", 100 * v[i]);
-    gpu_text(g, name[i], (float)x0, (float)y, 63, k);
+    gpu_text(g, name[i], (float)x0, (float)y, P[63], 1, k);
     double f = v[i] > 1 ? 1 : v[i];
-    gpu_rect(g, (float)(x0 + 13 * k), (float)y, (float)bw, (float)(5 * k), 21, 1);
+    gpu_rect(g, (float)(x0 + 13 * k), (float)y, (float)bw, (float)(5 * k), P[21], 1);
     if (f > 0) gpu_rect(g, (float)(x0 + 13 * k), (float)y, (float)(bw * f < 1 ? 1 : bw * f), (float)(5 * k), col, 1);
-    gpu_text(g, t, (float)(x0 + 17 * k + bw), (float)y, col, k);
+    gpu_text(g, t, (float)(x0 + 17 * k + bw), (float)y, col, 1, k);
   }
   g->font_id = fid;
 }
@@ -984,15 +1060,15 @@ void console_draw_error(Console *c) {
   if (c->err_line) snprintf(msg, sizeof msg, "ERROR at line %d: %s", c->err_line, c->errmsg);
   else snprintf(msg, sizeof msg, "ERROR: %s", c->errmsg);
   int k = gpu_default_scale(g), maxc = (g->w - 8 * k) / (4 * k), y = 3 * k + 7 * k, lines = 0;
-  gpu_rect(g, 0, 0, (float)g->w, (float)(7 * k * 6), 32, 1);
-  gpu_text(g, "ERROR", 4.0f * k, 3.0f * k, 63, k);
+  gpu_rect(g, 0, 0, (float)g->w, (float)(7 * k * 6), g->pal32[32], 1);
+  gpu_text(g, "ERROR", 4.0f * k, 3.0f * k, g->pal32[63], 1, k);
   const char *p = msg + 6;
   while (*p && lines < 5) {
     char line[256]; int n = (int)strlen(p);
     if (n > maxc) { n = maxc; while (n > 0 && p[n] != ' ') n--; if (!n) n = maxc; }
     if (n > 255) n = 255;
     memcpy(line, p, (size_t)n); line[n] = 0;
-    gpu_text(g, line, 4.0f * k, (float)y, 63, k);
+    gpu_text(g, line, 4.0f * k, (float)y, g->pal32[63], 1, k);
     p += n; while (*p == ' ') p++;
     y += 7 * k; lines++;
   }

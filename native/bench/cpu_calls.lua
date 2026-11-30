@@ -1,4 +1,5 @@
 -- title: Bench: CPU calls
+-- colors: palette
 -- For r64n bench: the CPU at its limit with function calls, closures and methods (metatables).
 local Vec = {}
 Vec.__index = Vec

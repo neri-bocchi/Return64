@@ -9,7 +9,8 @@
   const STORE_MOD = 'r64:ide:models';
   // Backward compatibility: storage key and entry fields used by v0.2 (Spanish names), still read on startup
   const STORE_MOD_OLD = 'r64:ide:modelos';
-  let images = [];   // [{name, w, h, px}]
+  const RGBA_CONSTANTS = R64.constantsFor('rgba');
+  let images = [];   // [{name, w, h, rgba}] (PNGs keep their alpha) or {name, w, h, px} (palette, saved by older versions)
   let models = [];   // [{model, texture}] (converted .glb models; the texture is an image or null)
 
   const TEMPLATE = `-- title: My game
@@ -161,11 +162,17 @@ end
           return;
         }
         setFromRom(rom);
-        setSource(rom.src);
+        setSource(withColorsLine(rom, rom.src));
         print(`📂 ROM opened: "${rom.title}" with ${images.length} images and ${models.length} models`, 'ok');
       } catch (err) { print('Could not open the ROM: ' + err.message, 'err'); }
     } else setSource(await f.text());
   };
+  // ROMs from before 32-bit color (palette cartridges) carry source code without "-- colors: palette":
+  // the line is added so the code keeps building as a palette cartridge
+  function withColorsLine(rom, code) {
+    if (rom.colors !== 'palette' || /^[ \t]*--[ \t]*colors[ \t]*:/im.test(code)) return code;
+    return '-- colors: palette\n' + code;
+  }
   function confirmReplace() { return src.value === lastSaved || src.value.trim() === '' || window.confirm('Replace the current code?'); }
   let lastSaved = '';
 
@@ -179,9 +186,10 @@ end
     const ex = (globalThis.R64_EXAMPLES || []).find(e => e.name === sel.value);
     sel.value = '';
     if (ex && confirmReplace()) {
-      try { setFromRom(R64.decodeROM(R64.romFromBase64(ex.rom))); } catch (e) { setImages([]); setModels([]); }
+      let exSrc = ex.src;
+      try { const rom = R64.decodeROM(R64.romFromBase64(ex.rom)); setFromRom(rom); exSrc = withColorsLine(rom, ex.src); } catch (e) { setImages([]); setModels([]); }
       exLibs = ex.libs || {};
-      setSource(ex.src);
+      setSource(exSrc);
       run();
     }
   };
@@ -210,7 +218,7 @@ end
         if (KW.has(w)) out += '<span class="t-kw">' + w + '</span>';
         else if (R64.NATIVE_NAMES.has(w)) out += '<span class="t-fn">' + w + '</span>';
         else if (STDLIB.has(w)) out += '<span class="t-std">' + w + '</span>';
-        else if (w in R64.CONSTANTS || w === 'SW' || w === 'SH') out += '<span class="t-const">' + w + '</span>';
+        else if (w in RGBA_CONSTANTS || w === 'SW' || w === 'SH') out += '<span class="t-const">' + w + '</span>';
         else out += w;
       } else out += esc(m[0]);
     }
@@ -282,7 +290,7 @@ end
     catch (e) { print('Warning: the images do not fit in the browser storage; download the ROM so you do not lose them.', 'err'); }
   }
   function setImages(list) {
-    images = (list || []).map(im => ({ name: im.name, w: im.w, h: im.h, px: im.px }));
+    images = (list || []).map(im => (im.rgba ? { name: im.name, w: im.w, h: im.h, rgba: im.rgba } : { name: im.name, w: im.w, h: im.h, px: im.px }));
     saveImages();
     renderImages();
   }
@@ -304,7 +312,8 @@ end
     const k = Math.max(1, Math.min(4, Math.floor(maxH / im.h), Math.floor(maxW / im.w)));
     cv.style.width = im.w * k + 'px'; cv.style.height = im.h * k + 'px';
     const ctx = cv.getContext('2d'), id = ctx.createImageData(im.w, im.h);
-    for (let p = 0; p < im.px.length; p++) {
+    if (im.rgba) id.data.set(im.rgba);
+    else for (let p = 0; p < im.px.length; p++) {
       const c = im.px[p];
       if (c === 255) continue;
       id.data[p * 4] = pal[c * 3]; id.data[p * 4 + 1] = pal[c * 3 + 1]; id.data[p * 4 + 2] = pal[c * 3 + 2]; id.data[p * 4 + 3] = 255;
@@ -362,7 +371,8 @@ end
     const ctx = cv.getContext('2d');
     ctx.drawImage(bmp, 0, 0);
     const data = ctx.getImageData(0, 0, bmp.width, bmp.height).data;
-    return { name: R64.imageName(file.name), w: bmp.width, h: bmp.height, px: R64.quantizeRGBA(bmp.width, bmp.height, data) };
+    // kept as RGBA: the compiler quantizes it to the palette only for "-- colors: palette" sources
+    return { name: R64.imageName(file.name), w: bmp.width, h: bmp.height, rgba: new Uint8Array(data.buffer.slice(0)) };
   }
   // .glb: the textures are read by the browser (PNG or JPEG) and the model is converted with R64.convertGLB
   async function readGLB(file) {
@@ -461,8 +471,17 @@ A face is visible when its vertices go clockwise as seen from the camera.</pre>`
       h += `<tr><td>${lib}</td><td>${esc(names.join('  '))}</td></tr>`;
     }
     h += '</table><h3>Constants</h3><div class="chips"><span class="chip">SW, SH = screen width and height</span>';
-    for (const k in R64.CONSTANTS) h += `<span class="chip">${k} = ${R64.CONSTANTS[k]}</span>`;
-    h += '</div><h3>Palette (index = r*16 + g*4 + b, or use rgb(r,g,b) with 0-3)</h3><div>';
+    for (const k in RGBA_CONSTANTS) {
+      const v = RGBA_CONSTANTS[k];
+      h += `<span class="chip">${k} = ${k in R64.COLOR_CONSTANTS_RGBA ? '0x' + v.toString(16).toUpperCase().padStart(8, '0') : v}</span>`;
+    }
+    h += '</div><h3>Colors</h3><pre>Colors are 0xRRGGBBAA: red, green, blue and alpha (opacity) from 00 to FF.\n' +
+      'rgb(r, g, b, [a]) builds one from 0-255 numbers. Alpha 0 is invisible (TRANSPARENT), FF is solid and\n' +
+      'anything in between blends with what is behind (draw translucent things last, back to front).\n' +
+      'PNG images keep their alpha. pget(x, y) returns 0xRRGGBBFF.</pre>' +
+      '<h3>Palette cartridges (-- colors: palette)</h3><pre>With the line "-- colors: palette" (and in ROMs from before 32-bit color) colors are\n' +
+      'indices of this 64-color palette (index = r*16 + g*4 + b, or rgb(r,g,b) with 0-3), the constants\n' +
+      'above are those indices and images are converted to the palette.</pre><div>';
     const p = R64.makePalette();
     for (let i = 0; i < 64; i++) {
       const lum = p[i * 3] * 0.3 + p[i * 3 + 1] * 0.59 + p[i * 3 + 2] * 0.11;

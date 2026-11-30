@@ -803,13 +803,13 @@
       const n = ++ai;
       if (n > args.length) throw argErr(n + 1, 'format', 'no value');
       const arg = args[n - 1];
-      let body, isNum = true, neg = false;
+      let body, isNum = true, neg = false, prefix = '', zeroPad = true;
       switch (conv) {
         case 'd': case 'i': {
           let x = checkNum(arg, n + 1, 'format');
           if (!Number.isInteger(x)) throw argErr(n + 1, 'format', 'number has no integer representation');
           neg = x < 0; body = String(Math.abs(x));
-          if (prec >= 0) body = body.padStart(prec, '0');
+          if (prec >= 0) { body = body.padStart(prec, '0'); zeroPad = false; }   // C ignores the 0 flag with a precision
           break;
         }
         case 'u': case 'o': case 'x': case 'X': {
@@ -818,8 +818,8 @@
           if (x < 0) x = x >>> 0;
           body = x.toString(conv === 'o' ? 8 : conv === 'u' ? 10 : 16);
           if (conv === 'X') body = body.toUpperCase();
-          if (prec >= 0) body = body.padStart(prec, '0');
-          if (flags.includes('#') && conv !== 'u' && x !== 0) body = (conv === 'o' ? '0' : conv === 'x' ? '0x' : '0X') + body;
+          if (prec >= 0) { body = body.padStart(prec, '0'); zeroPad = false; }
+          if (flags.includes('#') && conv !== 'u' && x !== 0) prefix = conv === 'o' ? '0' : conv === 'x' ? '0x' : '0X';
           break;
         }
         case 'c': isNum = false; body = String.fromCharCode(checkInt(arg, n + 1, 'format')); break;
@@ -828,7 +828,7 @@
           neg = x < 0 || Object.is(x, -0);
           const ax = Math.abs(x);
           const p = prec < 0 ? 6 : prec;
-          if (!isFinite(ax)) body = ax !== ax ? 'nan' : 'inf';
+          if (!isFinite(ax)) { body = ax !== ax ? 'nan' : 'inf'; zeroPad = false; }   // C pads nan/inf with spaces
           else if (conv === 'f' || conv === 'F') body = ax.toFixed(Math.min(p, 100));
           else if (conv === 'e' || conv === 'E') {
             const s2 = ax.toExponential(Math.min(p, 100));
@@ -857,8 +857,9 @@
         }
       }
       if (isNum) {
-        const sign = neg ? '-' : flags.includes('+') ? '+' : flags.includes(' ') ? ' ' : '';
-        if (flags.includes('0') && !flags.includes('-') && /^[0-9]/.test(body)) body = sign + body.padStart(width - sign.length, '0');
+        // zeros go between the sign/prefix and the digits, as in C: %08X -> 000000FF, %#08x -> 0x0000ff
+        const sign = (neg ? '-' : flags.includes('+') ? '+' : flags.includes(' ') ? ' ' : '') + prefix;
+        if (zeroPad && flags.includes('0') && !flags.includes('-')) body = sign + body.padStart(width - sign.length, '0');
         else body = sign + body;
       }
       if (body.length < width) body = flags.includes('-') ? body.padEnd(width) : body.padStart(width);

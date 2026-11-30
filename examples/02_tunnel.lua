@@ -3,7 +3,7 @@
 -- Complete game: dodge the blocks. Arrows/WASD or the touch d-pad to move.
 -- A (Z / Space) or START (Enter) to begin.
 
-local BACKGROUND = 1     -- very dark blue
+local BACKGROUND = 0x000055FF   -- very dark blue
 local COLORS = {RED, ORANGE, MAGENTA, YELLOW}
 local SPARK = {YELLOW, ORANGE, RED}
 

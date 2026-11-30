@@ -128,7 +128,7 @@ function draw()
         glPush()
         glMove(bx, 0, bz)
         glSize(6, 1, 6)
-        glPlane((i + j) % 2 == 0 and DGREEN or rgb(0, 2, 1))
+        glPlane((i + j) % 2 == 0 and DGREEN or rgb(0, 170, 85))
         glPop()
       end
     end

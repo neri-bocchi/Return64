@@ -12,7 +12,7 @@ void audio_beep(Audio *a, float freq, float dur, int wave, float vol);
 void audio_mix(Audio *a, float *out, int n);
 
 typedef struct lua_State lua_State;
-typedef struct { float *t, *uv; uint8_t *cols; int n, img; } UserMesh;   /* img: own texture (glModel), 0 = none */
+typedef struct { float *t, *uv; uint32_t *cols; int n, img; } UserMesh;   /* cols: pixel per triangle; img: own texture (glModel), 0 = none */
 
 typedef struct Console {
   Cart *cart;
@@ -40,8 +40,8 @@ typedef struct Console {
   uint64_t key_in, key_cur, key_prev;             /* keys, by console_key_name index */
   char text_in[256], text_cur[256];               /* typed text (UTF-8) */
   Gpu gpu;
-  uint8_t *vram;
-  GpuImage sprites[256]; uint8_t *sprite_px[256];
+  uint32_t *vram;                /* the images, as pixels */
+  GpuImage sprites[256]; uint32_t *sprite_px[256]; uint8_t *sprite_idx[256];
   UserMesh meshes[MAX_MESHES]; int nmeshes;
   char save_path[1024];
   void *user;

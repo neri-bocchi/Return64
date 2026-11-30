@@ -1,4 +1,5 @@
 -- title: Bench: GPU big meshes
+-- colors: palette
 -- For r64n bench: the triangle budget filled with meshes of 2000 triangles (glMkMesh),
 -- small and spread over the screen: measures how many triangles per second the GPU processes.
 local MESH

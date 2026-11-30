@@ -1,6 +1,6 @@
 20000 triangles: mesh 1
 20001 triangles: glMkMesh: too many triangles (max 20000)
-big meshes: 90
-glMkMesh: out of VRAM (63.5 of 64 MB used, the mesh needs 0.7 MB)
+big meshes: 83
+glMkMesh: out of VRAM (63.3 of 64 MB used, the mesh needs 0.8 MB)
 meshes in total: 512
 glMkMesh: too many meshes (max 512)

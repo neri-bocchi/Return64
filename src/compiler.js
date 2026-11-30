@@ -565,7 +565,7 @@
   // ---------------------------------------------------------- cartridges
   function parseMeta(src) {
     const meta = {};
-    const re = /^[ \t]*--[ \t]*(title|author|fps|res)[ \t]*:[ \t]*(.+?)[ \t]*$/gim;
+    const re = /^[ \t]*--[ \t]*(title|author|fps|res|colors)[ \t]*:[ \t]*(.+?)[ \t]*$/gim;
     let m;
     while ((m = re.exec(src))) {
       const k = m[1].toLowerCase();
@@ -672,13 +672,30 @@
         throw new R64.CompileError(`resolution out of range: ${w}x${h} (minimum 64x64, maximum ${R64.MAX_W}x${R64.MAX_H})`, 1, 0);
       }
     }
+    // color mode: "-- colors: palette" (palette indices 0-63, like cartridges v2-v4) or rgba (0xRRGGBBAA, the default).
+    // opts.colors (the version of a ROM being loaded) wins over the source.
+    let colors = 'rgba';
+    if (meta.colors !== undefined) {
+      if (meta.colors !== 'palette' && meta.colors !== 'rgba') {
+        const k = src.search(/^[ \t]*--[ \t]*colors[ \t]*:/im);
+        throw new R64.CompileError(`invalid colors '${meta.colors}' (use palette or rgba)`, src.slice(0, k).split('\n').length, 0);
+      }
+      colors = meta.colors;
+    }
+    if (opts.colors) colors = opts.colors === 'rgba' ? 'rgba' : 'palette';
     const js = compileToJS(src);
     try { new Function('$R', js); } catch (e) { // eslint-disable-line no-new-func
       throw new R64.CompileError('internal compiler error: ' + e.message, 0, 0);
     }
-    const images = opts.images || [], models = opts.models || [];
-    try { R64.checkImages(images); R64.checkModels(models, images); } catch (e) { throw new R64.CompileError(e.message, 0, 0); }
+    let images = opts.images || [];
+    const models = opts.models || [];
+    try {
+      R64.checkImages(images);
+      images = images.map(im => R64.imageFor(im, colors));   // palette: quantized; rgba: kept as RGBA
+      R64.checkModels(models, images);
+    } catch (e) { throw new R64.CompileError(e.message, 0, 0); }
     return {
+      colors,
       images,
       models,
       title: opts.title || meta.title || 'Untitled',

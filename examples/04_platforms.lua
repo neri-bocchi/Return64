@@ -110,7 +110,7 @@ function update()
 end
 
 function draw()
-  cls(rgb(1, 2, 3))
+  cls(rgb(85, 170, 255))
 
   -- clouds (cell 6), with parallax
   for i = 0, 3 do

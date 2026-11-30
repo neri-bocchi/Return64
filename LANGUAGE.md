@@ -32,6 +32,7 @@ If a key appears more than once, the first one wins.
 | `author` | text | empty | Author |
 | `res` | `WIDTHxHEIGHT`, from 64×64 to 640×480 | `640x480` | Screen resolution. A lower resolution draws fewer pixels and runs better on slow devices |
 | `fps` | `30` or `60` | `60` | Frequency of `update`. Any other value is taken as 60 |
+| `colors` | `rgba` or `palette` | `rgba` | How colors are written: `0xRRGGBBAA` (`rgba`) or the old 64-color palette (`palette`, see section 7) |
 
 If the resolution is invalid or out of range, the cartridge does not compile.
 
@@ -99,12 +100,26 @@ in the examples it gives between 0.9 and 1.4 times the real value.
 |---|---|
 | Screen | `SW`, `SH`: width and height according to `-- res` |
 | Buttons | `LEFT` 0, `RIGHT` 1, `UP` 2, `DOWN` 3, `BTN_A` 4, `BTN_B` 5, `BTN_X` 6, `BTN_Y` 7, `START` 8 |
-| Colors | `BLACK` 0, `DBLUE` 2, `BLUE` 3, `DGREEN` 8, `TEAL` 10, `GREEN` 12, `CYAN` 15, `GRAY` 21, `SKY` 27, `DRED` 32, `PURPLE` 34, `BROWN` 36, `LGRAY` 42, `LIME` 44, `RED` 48, `MAGENTA` 51, `ORANGE` 56, `PINK` 58, `YELLOW` 60, `CREAM` 62, `WHITE` 63 |
+| Colors | `BLACK` 0x000000FF, `DBLUE` 0x0000AAFF, `BLUE` 0x0000FFFF, `DGREEN` 0x00AA00FF, `TEAL` 0x00AAAAFF, `GREEN` 0x00FF00FF, `CYAN` 0x00FFFFFF, `GRAY` 0x555555FF, `SKY` 0x55AAFFFF, `DRED` 0xAA0000FF, `PURPLE` 0xAA00AAFF, `BROWN` 0xAA5500FF, `LGRAY` 0xAAAAAAFF, `LIME` 0xAAFF00FF, `RED` 0xFF0000FF, `MAGENTA` 0xFF00FFFF, `ORANGE` 0xFFAA00FF, `PINK` 0xFFAAAAFF, `YELLOW` 0xFFFF00FF, `CREAM` 0xFFFFAAFF, `WHITE` 0xFFFFFFFF, `TRANSPARENT` 0x00000000 |
 
-### Palette
-There are 64 colors, with 4 levels per channel: `index = r*16 + g*4 + b`, with `r`, `g` and `b` between 0 and 3.
-`rgb(r, g, b)` does that calculation, so `rgb(3, 2, 0)` gives 56, which is `ORANGE`.
-Color arguments (`c`) are always indices from 0 to 63. 3D with light and fog is shaded in full color.
+### Colors
+Colors are 32-bit numbers written as `0xRRGGBBAA`: red, green, blue and alpha, from `00` to `FF` each.
+`0xFF0000FF` is opaque red and `0xFF000080` is half-transparent red. `rgb(r, g, b, [a])` builds the same number
+from channels between 0 and 255 (`a` is 255 by default): `rgb(255, 170, 0)` is `ORANGE`.
+
+**Always write the alpha.** `0xFF0000` is not red: it reads as `0x00FF0000`, a green with alpha 0, which is
+invisible. The constants and `rgb()` already include it.
+
+**Transparency.** Every color argument and every image pixel has alpha:
+- alpha 0 draws nothing;
+- alpha 255 replaces the pixel;
+- anything in between mixes with what is already on the screen.
+
+In 3D, light and fog change only the color, never the alpha, and any visible pixel (alpha above 0) writes the
+z-buffer. So translucent things (glass, smoke, water) go last, from far to near. `cls(c)` ignores the alpha:
+the screen is always opaque.
+
+A negative number is never a color: `glFog(near, far, -1)` turns the fog off.
 
 ## 4. Global functions
 
@@ -129,15 +144,15 @@ Saved data is kept apart by title: two games with the same `-- title` share thei
 | Function | Description |
 |---|---|
 | `cls([c])` | Clears the screen and the z-buffer |
-| `pset(x, y, c)` / `pget(x, y)` | Draws a pixel / returns the color of a pixel (approximate index) |
+| `pset(x, y, c)` / `pget(x, y)` | Draws a pixel / returns the color of a pixel as `0xRRGGBBFF` (0 outside the screen) |
 | `line(x1, y1, x2, y2, c)` | Line |
 | `rect(x, y, w, h, c)` / `rectf(...)` | Outlined / filled rectangle |
 | `circ(x, y, r, c)` / `circf(...)` | Outlined / filled circle |
 | `tri(x1, y1, x2, y2, x3, y3, c)` | Filled triangle |
 | `text(s, x, y, [c], [scale])` | Writes text and returns its width. It uses the 3×5 font; the default scale depends on the screen height (2 at 640×480). With a custom font and no color, it uses the colors of the image |
 | `font(img, width, height, [first], [spacing], [fixed])` | Uses an image as a font: a grid of `width`×`height` letters starting at character `first` (32, space, by default). `font()` goes back to the console font |
-| `rgb(r, g, b)` | Palette index from components from 0 to 3 |
-| `sprdef(id, width, data, palette)` | Defines a sprite from a string. Each character `0`-`9` or `a`-`f` picks a color from the `palette` table (`"0"` is the first one), `.` is transparent and spaces are ignored. Up to 128×128 |
+| `rgb(r, g, b, [a])` | Color `0xRRGGBBAA` from channels between 0 and 255 (`a` is 255 by default) |
+| `sprdef(id, width, data, palette)` | Defines a sprite from a string. Each character `0`-`9` or `a`-`f` picks a color from the `palette` table (`"0"` is the first one; colors can have alpha), `.` is transparent and spaces are ignored. Up to 128×128 |
 | `spr(id, x, y, [scale], [mirror])` | Draws a sprite defined with `sprdef` |
 
 ```lua
@@ -213,7 +228,7 @@ A face is visible if its vertices go clockwise as seen from the camera.
 
 | Function | Description |
 |---|---|
-| `glMkMesh(data, [uv])` | Creates a mesh and returns its id. `data` is `{x1,y1,z1, x2,y2,z2, x3,y3,z3, c, ...}` (10 numbers per triangle). `uv`, if given, has `{u1,v1, u2,v2, u3,v3, ...}` (6 per triangle). The limit is 20,000 triangles per mesh and 512 meshes, and they take VRAM: 37 bytes per triangle, 61 with UVs, out of a total of 64 MB |
+| `glMkMesh(data, [uv])` | Creates a mesh and returns its id. `data` is `{x1,y1,z1, x2,y2,z2, x3,y3,z3, c, ...}` (10 numbers per triangle). `uv`, if given, has `{u1,v1, u2,v2, u3,v3, ...}` (6 per triangle). The limit is 20,000 triangles per mesh and 512 meshes, and they take VRAM: 40 bytes per triangle, 64 with UVs, out of a total of 64 MB |
 | `glMesh(id, [c])` | Draws a mesh. Textured meshes from `glModel` use their texture on their own |
 | `glModel(name, [{height=, scale=, rotate=}])` | Builds the mesh of `name.glb`, resting on `y = 0` and centered on x/z. `height` scales it to that height in meters (or `scale` multiplies it) and `rotate` turns it in degrees around the y axis. If the model is animated, it returns a list with 16 ids, one per frame; otherwise a single id |
 
@@ -279,6 +294,30 @@ end
 There are more complete examples in [`examples/`](examples/).
 
 ## 7. Compatibility
+
+### Palette cartridges (before color v2)
+
+Up to version 0.2, colors were indices of a fixed 64-color palette (4 levels per channel:
+`index = r*16 + g*4 + b`, with `r`, `g` and `b` from 0 to 3). Cartridges built back then (versions 2, 3 and 4)
+keep running exactly as before: the cartridge version tells the console which kind of color it uses.
+
+An old source that still uses indices (`cls(2)`, `rgb(3, 2, 0)`, constants compared as numbers) keeps working
+if it starts with:
+
+```lua
+-- colors: palette
+```
+
+In that mode everything is as it was: colors are indices 0-63, `rgb(r, g, b)` takes channels from 0 to 3,
+`pget` returns the nearest index, images are converted to the palette when the cartridge is built (alpha below
+128 becomes transparent, the rest opaque), there is no `TRANSPARENT` constant and the cartridge is built as
+version 3 (source) or 4 (R64 ASM).
+
+To move such a game to the new colors, remove that line and change every number that is a color: the named
+constants (`RED`, `WHITE`…) already work, `rgb(r, g, b)` becomes `rgb(r * 85, g * 85, b * 85)` and a raw
+index `i` becomes `rgb((i // 16) * 85, (i // 4 % 4) * 85, (i % 4) * 85)`.
+
+### Spanish names
 
 Older cartridges and sources written with the Spanish names of version 0.2 keep working. These old names are
 still accepted, but new code should use the English ones:

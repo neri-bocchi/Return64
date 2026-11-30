@@ -5,8 +5,16 @@
  *         (200,000 per frame at 60 fps). If a frame goes over, the game slows down.
  *   RAM   16 MB for the Lua program (real limit: going over gives "not enough memory")
  *   VRAM  64 MB for images, textures and meshes
- *   ROM   .r64 cartridge: v4 with R64 ASM, or v3 with the Lua code (the web version's)
- *   GPU   up to 640x480, 64 colors, z-buffered triangles, textures, fog, sprites and text
+ *   ROM   .r64 cartridge: v6 with R64 ASM, or v5 with the Lua code (the web version's); up to 16 MB
+ *         (v4/v3: the same with the old 64-color palette, see "color modes" below)
+ *   GPU   up to 640x480, 32-bit color 0xRRGGBBAA with alpha blending, z-buffered triangles, textures, fog,
+ *         sprites and text
+ *
+ * Color modes (chosen by the cartridge version):
+ *   RGBA     v5 (Lua code) and v6 (R64 ASM): colors are 0xRRGGBBAA. The default for new sources.
+ *   LEGACY   v2, v3 (Lua code) and v4 (R64 ASM): colors are indices of the 64-color palette, exactly as
+ *            before color v2. Sources with the meta line "-- colors: palette" build in this mode.
+ * Inside the console everything is a 32-bit pixel (see Pixels below) in both modes.
  */
 #ifndef R64N_H
 #define R64N_H
@@ -25,23 +33,34 @@
 #define GPU_TRIS_FRAME 100000u            /* virtual GPU: triangles per frame (at 60 fps); if it goes over, the frame lasts longer */
 #define RAM_LIMIT (16u * 1024 * 1024)
 #define VRAM_LIMIT (64u * 1024 * 1024)    /* cartridge images and glMkMesh meshes */
-/* VRAM taken by a mesh: 9 floats + 1 color per triangle, and 6 more floats if it has UV */
-#define MESH_BYTES(n, uv) ((size_t)(n) * (37 + ((uv) ? 24 : 0)))
+#define ROM_MAX_BYTES (16u * 1024 * 1024) /* maximum size of a cartridge (larger ones do not build or load) */
+/* VRAM taken by a mesh: 9 floats + 1 color per triangle (1 byte with the palette, 4 in RGBA), and 6 more
+ * floats if it has UV. Images: 1 byte per pixel with the palette, 4 in RGBA */
+#define MESH_BYTES(n, uv, rgba) ((size_t)(n) * ((rgba) ? 40 : 37) + ((uv) ? (size_t)(n) * 24 : 0))
+#define IMG_BYTES(npx, rgba) ((size_t)(npx) * ((rgba) ? 4 : 1))
 
 /* ---------------- .r64 cartridge (format shared with the web version) ----------------
- *  "R64" 0x1A, u8 version (2, 3 or 4), u8 fps, u16 width, u16 height
+ *  "R64" 0x1A, u8 version (2 to 6), u8 fps, u16 width, u16 height
  *  str title, str author                (str = u16 length + UTF-8)
- *  lstr program: v2/v3 Lua code as text; v4 R64 ASM (see CPU.md and r64asm.c), without the source code
- *  [version 3] u16 #images { str name, u16 width, u16 height, u32 bytes, RLE (repeats, value) }
+ *  lstr program: v2/v3/v5 Lua code as text; v4/v6 R64 ASM (see CPU.md and r64asm.c), without the source code
+ *  [version 3+] u16 #images { str name, u16 width, u16 height, u32 bytes, RLE }
+ *       v3/v4: RLE of palette indices (repeats 1-255, index 0-63 or 255 = transparent)
+ *       v5/v6: RLE32 (repeats 1-255, R, G, B, A)
  *  [u16 #models { ... }]  only if there are models (see Model)
  *  u32 CRC32 of everything above
- * Images are indices into the 64-color palette (255 = transparent).
  */
 #define MAX_IMAGES 64
 #define IMG_MAX_SIDE 1024
-#define TRANSPARENT 255
+#define TRANSPARENT 255        /* transparent palette index (v3/v4 images, .glb atlases) */
 
-typedef struct { char name[33]; int w, h; uint8_t *px; } Image;
+/* Pixels: in memory (images, sprites, framebuffer) a color is a uint32_t with R in the low byte:
+ * R | G << 8 | B << 16 | A << 24 (the bytes R, G, B, A on a little-endian machine). Fully transparent = 0. */
+static inline uint32_t px_make(uint32_t r, uint32_t g, uint32_t b, uint32_t a) { return r | (g << 8) | (b << 16) | (a << 24); }
+/* 0xRRGGBBAA (the Lua API's RGBA colors) <-> pixel */
+static inline uint32_t px_from_rgba(uint32_t c) { return (c >> 24) | ((c >> 8) & 0xff00u) | ((c << 8) & 0xff0000u) | (c << 24); }
+static inline uint32_t px_to_rgba(uint32_t p) { return ((p & 255u) << 24) | ((p & 0xff00u) << 8) | ((p >> 8) & 0xff00u) | (p >> 24); }
+
+typedef struct { char name[33]; int w, h; uint32_t *px; } Image;
 
 /* 3D models converted from .glb (see model.c and src/model.js). They go after the images, only if there are any:
  *  u16 #models { str name, u8 flags (1 = UV), str image ("" no texture), u16 frames, u32 vertices,
@@ -62,6 +81,7 @@ typedef struct {
 typedef struct {
   char title[128], author[128];
   int fps, w, h;
+  int rgba;                     /* color mode: 1 RGBA (v5/v6), 0 LEGACY palette (v2-v4) */
   char *src; size_t srclen;     /* Lua code (v2/v3 cartridges or built from .lua) */
   uint8_t *obj; size_t objlen;  /* R64 ASM (v4 cartridges) */
   int nimages; Image images[MAX_IMAGES];
@@ -90,5 +110,15 @@ int png_write(const char *path, int w, int h, const uint8_t *rgba);
 
 /* palette: 64 colors, index = r*16 + g*4 + b, each channel 0..3 */
 static inline void pal_rgb(int i, int *r, int *g, int *b) { *r = ((i >> 4) & 3) * 85; *g = ((i >> 2) & 3) * 85; *b = (i & 3) * 85; }
+/* palette index (0-63, or TRANSPARENT) -> pixel, and back (exact for palette colors) */
+static inline uint32_t pal_px(int i) {
+  if (i == TRANSPARENT) return 0;
+  int r, g, b; pal_rgb(i, &r, &g, &b); return px_make((uint32_t)r, (uint32_t)g, (uint32_t)b, 255);
+}
+static inline int px_pal(uint32_t p) {
+  if (!(p >> 24)) return TRANSPARENT;
+  int r = p & 255, g = (p >> 8) & 255, b = (p >> 16) & 255;
+  return ((r + 42) / 85 << 4) | ((g + 42) / 85 << 2) | ((b + 42) / 85);
+}
 
 #endif

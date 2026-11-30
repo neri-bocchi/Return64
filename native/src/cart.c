@@ -42,7 +42,7 @@ static void bf32(Buf *b, float f) { uint32_t u; memcpy(&u, &f, 4); bu32(b, u); }
 int cart_save(const Cart *c, const char *path, char *err, size_t errlen) {
   Buf b = {0};
   bput(&b, MAGIC, 4);
-  bu8(&b, c->obj ? 4 : 3); bu8(&b, (uint32_t)c->fps); bu16(&b, (uint32_t)c->w); bu16(&b, (uint32_t)c->h);
+  bu8(&b, c->obj ? (c->rgba ? 6 : 4) : (c->rgba ? 5 : 3)); bu8(&b, (uint32_t)c->fps); bu16(&b, (uint32_t)c->w); bu16(&b, (uint32_t)c->h);
   bstr(&b, c->title); bstr(&b, c->author);
   if (c->obj) { bu32(&b, (uint32_t)c->objlen); bput(&b, c->obj, c->objlen); }
   else { bu32(&b, (uint32_t)c->srclen); bput(&b, c->src, c->srclen); }
@@ -52,10 +52,15 @@ int cart_save(const Cart *c, const char *path, char *err, size_t errlen) {
     Buf r = {0};
     size_t n = (size_t)im->w * im->h;
     for (size_t k = 0; k < n;) {
-      uint8_t v = im->px[k], cnt = 1;
+      uint32_t v = im->px[k]; uint8_t cnt = 1;
       while (cnt < 255 && k + cnt < n && im->px[k + cnt] == v) cnt++;
-      uint8_t pair[2] = {cnt, v};
-      bput(&r, pair, 2);
+      if (c->rgba) {        /* RLE32: repeats, R, G, B, A */
+        uint8_t run[5] = {cnt, (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
+        bput(&r, run, 5);
+      } else {              /* palette indices (the images of a palette cartridge only have palette colors) */
+        uint8_t pair[2] = {cnt, (uint8_t)px_pal(v)};
+        bput(&r, pair, 2);
+      }
       k += cnt;
     }
     bstr(&b, im->name); bu16(&b, (uint32_t)im->w); bu16(&b, (uint32_t)im->h); bu32(&b, (uint32_t)r.n); bput(&b, r.b, r.n);
@@ -110,7 +115,7 @@ int cart_load(Cart *c, const char *path, char *err, size_t errlen) {
   fseek(f, 0, SEEK_END);
   long len = ftell(f);
   fseek(f, 0, SEEK_SET);
-  if (len < 16 || len > 64L * 1024 * 1024) { fclose(f); snprintf(err, errlen, "invalid ROM file"); return -1; }
+  if (len < 16 || len > (long)ROM_MAX_BYTES) { fclose(f); snprintf(err, errlen, "invalid ROM file"); return -1; }
   uint8_t *d = malloc((size_t)len);
   if (fread(d, 1, (size_t)len, f) != (size_t)len) { fclose(f); free(d); snprintf(err, errlen, "read error"); return -1; }
   fclose(f);
@@ -120,13 +125,14 @@ int cart_load(Cart *c, const char *path, char *err, size_t errlen) {
   Rd r = {d + 4, d + len - 4, 0};
   uint32_t ver = ru8(&r);
   if (ver == 1) { free(d); snprintf(err, errlen, "this ROM is from the first version of Return64 (R64Script): rebuild it from its source code"); return -1; }
-  if (ver < 2 || ver > 4) { free(d); snprintf(err, errlen, "unsupported ROM version: %u", ver); return -1; }
+  if (ver < 2 || ver > 6) { free(d); snprintf(err, errlen, "unsupported ROM version: %u", ver); return -1; }
   c->fps = ru8(&r) == 30 ? 30 : 60;
   c->w = (int)ru16(&r); c->h = (int)ru16(&r);
   rstr(&r, c->title, sizeof c->title); rstr(&r, c->author, sizeof c->author);
   uint32_t sl = ru32(&r);
   if (r.bad || !need(&r, sl) || c->w < 64 || c->h < 64 || c->w > SCREEN_W || c->h > SCREEN_H) { free(d); snprintf(err, errlen, "invalid ROM (header or resolution %dx%d)", c->w, c->h); return -1; }
-  if (ver == 4) { c->obj = malloc(sl + 1); memcpy(c->obj, r.p, sl); c->objlen = sl; }
+  c->rgba = ver >= 5;
+  if (ver == 4 || ver == 6) { c->obj = malloc(sl + 1); memcpy(c->obj, r.p, sl); c->objlen = sl; }
   else { c->src = malloc(sl + 1); memcpy(c->src, r.p, sl); c->src[sl] = 0; c->srclen = sl; }
   r.p += sl;
   if (ver >= 3) {
@@ -139,14 +145,25 @@ int cart_load(Cart *c, const char *path, char *err, size_t errlen) {
       uint32_t bl = ru32(&r);
       if (r.bad || !need(&r, bl) || !valid_name(im->name) || im->w < 1 || im->h < 1 || im->w > IMG_MAX_SIDE || im->h > IMG_MAX_SIDE) { r.bad = 1; break; }
       size_t tot = (size_t)im->w * im->h, o = 0;
-      im->px = malloc(tot);
+      im->px = malloc(tot * sizeof(uint32_t));
       c->nimages++;
-      for (uint32_t k = 0; k + 1 < bl; k += 2) {
-        uint8_t cnt = r.p[k], v = r.p[k + 1];
-        if (!cnt || o + cnt > tot || (v > 63 && v != TRANSPARENT)) { r.bad = 1; break; }
-        memset(im->px + o, v, cnt); o += cnt;
+      if (c->rgba) {        /* RLE32 (fully transparent pixels become 0) */
+        for (uint32_t k = 0; k + 4 < bl; k += 5) {
+          const uint8_t *q = r.p + k;
+          uint32_t cnt = q[0], v = q[4] ? px_make(q[1], q[2], q[3], q[4]) : 0;
+          if (!cnt || o + cnt > tot) { r.bad = 1; break; }
+          for (uint32_t j = 0; j < cnt; j++) im->px[o++] = v;
+        }
+        if (o != tot || bl % 5) r.bad = 1;
+      } else {              /* palette indices, converted to pixels */
+        for (uint32_t k = 0; k + 1 < bl; k += 2) {
+          uint8_t cnt = r.p[k], v = r.p[k + 1];
+          if (!cnt || o + cnt > tot || (v > 63 && v != TRANSPARENT)) { r.bad = 1; break; }
+          uint32_t pv = pal_px(v);
+          for (uint32_t j = 0; j < cnt; j++) im->px[o++] = pv;
+        }
+        if (o != tot || (bl & 1)) r.bad = 1;
       }
-      if (o != tot || (bl & 1)) r.bad = 1;
       r.p += bl;
     }
   }
@@ -187,15 +204,17 @@ int cart_load(Cart *c, const char *path, char *err, size_t errlen) {
 }
 
 /* ---------------- from source code ---------------- */
-static void parse_meta(Cart *c) {
+static int parse_meta(Cart *c, char *err, size_t errlen) {
   const char *p = c->src;
+  int line = 1, colors_seen = 0;
+  c->rgba = 1;
   while (*p) {
     const char *eol = strchr(p, '\n'); if (!eol) eol = p + strlen(p);
     const char *q = p; while (q < eol && isspace((unsigned char)*q)) q++;
     if (q + 2 < eol && q[0] == '-' && q[1] == '-') {
       q += 2; while (q < eol && isspace((unsigned char)*q)) q++;
-      static const char *KEYS[] = {"title:", "author:", "fps:", "res:"};
-      for (int k = 0; k < 4; k++) {
+      static const char *KEYS[] = {"title:", "author:", "fps:", "res:", "colors:"};
+      for (int k = 0; k < 5; k++) {
         size_t kl = strlen(KEYS[k]);
         if ((size_t)(eol - q) <= kl || strncasecmp(q, KEYS[k], kl)) continue;
         const char *v = q + kl; while (v < eol && isspace((unsigned char)*v)) v++;
@@ -205,10 +224,18 @@ static void parse_meta(Cart *c) {
         if (k == 1 && !c->author[0]) snprintf(c->author, sizeof c->author, "%s", buf);
         if (k == 2) c->fps = atoi(buf) == 30 ? 30 : 60;
         if (k == 3) { int w = 0, h = 0; if (sscanf(buf, "%dx%d", &w, &h) == 2 || sscanf(buf, "%dX%d", &w, &h) == 2) { c->w = w; c->h = h; } else c->w = -1; }
+        if (k == 4 && !colors_seen) {   /* color mode: "palette" (v3/v4 cartridge, 64 colors) or "rgba" (the default) */
+          colors_seen = 1;
+          if (!strcmp(buf, "palette")) c->rgba = 0;
+          else if (!strcmp(buf, "rgba")) c->rgba = 1;
+          else { snprintf(err, errlen, "line %d: invalid colors '%s' (use palette or rgba)", line, buf); return -1; }
+        }
       }
     }
     p = *eol ? eol + 1 : eol;
+    line++;
   }
+  return 0;
 }
 
 static void image_name(const char *file, char *out) {
@@ -392,7 +419,7 @@ int cart_from_source(Cart *c, const char *src_path, const char *img_dir, char *e
   fclose(f);
   if (expand_includes(c, src_path, err, errlen)) { cart_free(c); return -1; }
   c->fps = 60; c->w = SCREEN_W; c->h = SCREEN_H;
-  parse_meta(c);
+  if (parse_meta(c, err, errlen)) { cart_free(c); return -1; }
   if (!c->title[0]) snprintf(c->title, sizeof c->title, "Untitled");
   if (c->w < 64 || c->h < 64 || c->w > SCREEN_W || c->h > SCREEN_H) {
     snprintf(err, errlen, "%s: invalid resolution in '-- res:' (minimum 64x64, maximum %dx%d)", src_path, SCREEN_W, SCREEN_H);
@@ -433,10 +460,11 @@ int cart_from_source(Cart *c, const char *src_path, const char *img_dir, char *e
     Image *im = &c->images[c->nimages++];
     image_name(files[i], im->name);
     for (int j = 0; j < c->nimages - 1; j++) if (!strcmp(c->images[j].name, im->name)) { snprintf(err, errlen, "two images are named '%s'", im->name); rc = -1; }
-    im->w = w; im->h = h; im->px = malloc((size_t)w * h);
+    im->w = w; im->h = h; im->px = malloc(sizeof(uint32_t) * (size_t)w * h);
     for (int k = 0; k < w * h; k++) {
       const uint8_t *q = rgba + k * 4;
-      im->px[k] = q[3] < 128 ? TRANSPARENT : (uint8_t)((((q[0] + 42) / 85) << 4) | (((q[1] + 42) / 85) << 2) | ((q[2] + 42) / 85));
+      if (c->rgba) im->px[k] = q[3] ? px_make(q[0], q[1], q[2], q[3]) : 0;    /* kept exactly (alpha 0 -> 0) */
+      else im->px[k] = pal_px(q[3] < 128 ? TRANSPARENT : (((q[0] + 42) / 85) << 4) | (((q[1] + 42) / 85) << 2) | ((q[2] + 42) / 85));
     }
     free(rgba);
   }

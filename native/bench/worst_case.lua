@@ -1,4 +1,5 @@
 -- title: Bench: combined worst case
+-- colors: palette
 -- For r64n bench: everything together, like a demanding game: ~96,000 triangles in big meshes, the CPU
 -- full of logic (BENCH iterations) and a text HUD on top.
 BENCH_CPU = true   -- r64n bench calibrates with the cycles only (the triangles are already fixed)

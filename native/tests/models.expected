@@ -3,10 +3,10 @@ texture	16	8
 false	true
 false	true
 compat	integer
-top left	48
-top right	3
-bottom left	60
-bottom right	63
-top face	12
-plain cube	48
+top left	4278190335
+top right	65535
+bottom left	4294902015
+bottom right	4294967295
+top face	16711935
+plain cube	4278190335
 the wave rises	true

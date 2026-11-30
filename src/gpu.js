@@ -1,6 +1,14 @@
 // Return64 - Virtual GPU: framebuffer (640x480 by default), 2D and 3D software rasterizer.
 // Designed to be cheap: flat shading per triangle, nearest-neighbor textures,
 // a 1/z z-buffer and clipping only against the near plane.
+//
+// Colors: the framebuffer and the images are Int32Array in canvas byte order (R, G, B, A in memory,
+// i.e. 0xAABBGGRR as a little-endian int32: kept signed so V8 works with small integers). Two cartridge color modes (see api.js and rom.js):
+//  - palette (cartridge versions 2-4): colors are palette indices 0-63
+//  - rgba (versions 5-6): colors are 0xRRGGBBAA with full alpha blending
+// Every pixel with source alpha 0 is skipped, 255 replaces, anything else blends with
+//   t = s*a + d*(255-a) + 128;  out = (t + (t >> 8)) >> 8   per channel (must match the native version).
+// A translucent primitive blends each pixel at most once per call.
 (function () {
   const R64 = globalThis.R64 || (globalThis.R64 = {});
 
@@ -9,10 +17,52 @@
   const MAX_MESHES = 512;
   const MAX_MESH_TRIS = 20000;
   const VRAM_LIMIT = 64 * 1024 * 1024;   // cartridge images + meshes (same as the native version)
-  const meshBytes = (n, uv) => n * (37 + (uv ? 24 : 0));
+  // VRAM per mesh triangle: palette cartridges 37 bytes (61 with UV), RGBA cartridges 40 (64 with UV)
+  const meshBytes = (n, uv, rgba) => n * ((rgba ? 40 : 37) + (uv ? 24 : 0));
   const MSTACK = 32;
+  const TEX_TABLE = 80;   // maximum colors of an image for the indexed texture path
 
   function num(v, d) { return typeof v === 'number' && v === v ? v : d; }
+
+  // Image/sprite {px} -> also solid (only alpha 0 or 255) and, with few colors (always with palette images),
+  // idx/pal: indices into its own color list, so textures and billboards light and fog a small table
+  // per triangle instead of every texel.
+  function indexImage(o) {
+    const px = o.px, n = px.length, seen = new Map(), idx = new Uint8Array(n);
+    let few = true, solid = true;
+    for (let i = 0; i < n; i++) {
+      const c = px[i], a = c >>> 24;
+      if (a !== 0 && a !== 255) solid = false;
+      if (!few) { if (!solid) break; continue; }
+      let j = seen.get(c);
+      if (j === undefined) { if (seen.size >= TEX_TABLE) { few = false; continue; } j = seen.size; seen.set(c, j); }
+      idx[i] = j;
+    }
+    o.solid = solid;
+    if (few) { o.idx = idx; o.pal = Int32Array.from(seen.keys()); }
+    return o;
+  }
+
+  // Blends the source color s (framebuffer format) with alpha a (1-254) over the destination d.
+  // Exact rounding of /255; the result is opaque (the screen always is).
+  function blend(d, s, a) {
+    const ia = 255 - a;
+    let t = (s & 255) * a + (d & 255) * ia + 128;
+    const r = (t + (t >> 8)) >> 8;
+    t = ((s >>> 8) & 255) * a + ((d >>> 8) & 255) * ia + 128;
+    const g = (t + (t >> 8)) >> 8;
+    t = ((s >>> 16) & 255) * a + ((d >>> 16) & 255) * ia + 128;
+    const b = (t + (t >> 8)) >> 8;
+    return 0xFF000000 | (b << 16) | (g << 8) | r;
+  }
+  // alpha * alpha with the same rounding (tinted images)
+  function mulA(x, y) { const t = x * y + 128; return (t + (t >> 8)) >> 8; }
+  // 0xRRGGBBAA (any number: floored, modulo 2^32) -> framebuffer format
+  function rgbaToFB(c) {
+    const v = Math.floor(c) >>> 0;
+    return (v << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24);
+  }
+  R64.rgbaToFB = rgbaToFB;
 
   // ---- Primitive meshes ----
   // Each vertex is [x, y, z, u, v]. They return {t: 9 floats per triangle, uv: 6 floats per triangle}.
@@ -123,11 +173,11 @@
       this.h = h || R64.SCREEN_H;
       const n = this.w * this.h;
       this.buffer = new ArrayBuffer(n * 4);
-      this.fb = new Uint32Array(this.buffer);
+      this.fb = new Int32Array(this.buffer);
       this.pixels = new Uint8ClampedArray(this.buffer);
       this.zb = new Float32Array(n);
       this.palRGB = R64.makePalette();
-      this.pal32 = new Uint32Array(64);
+      this.pal32 = new Int32Array(64);
       for (let i = 0; i < 64; i++) this.pal32[i] = this.pack(this.palRGB[i * 3], this.palRGB[i * 3 + 1], this.palRGB[i * 3 + 2]);
       this.sprites = new Array(MAX_SPRITES).fill(null);
       this.meshes = [];
@@ -135,14 +185,34 @@
       this.font = R64.FONT;
       this.tris = 0; // statistics
       this.sent = 0; // triangles sent in the frame, like the native version (cls does not reset it): the GPU budget
-      this.texTable = new Uint32Array(64);
+      // per-triangle cache of lit/fogged texels: key = texel, valid while gen matches
+      this.tcK = new Int32Array(256); this.tcV = new Int32Array(256); this.tcG = new Uint32Array(256); this.tcGen = 0;
+      this.texTbl = new Int32Array(TEX_TABLE);   // colors of an indexed texture, lit and fogged for the current triangle
+      this.rgba = false;   // color mode: false = palette (default), true = 0xRRGGBBAA
       this.tex = null;
       this.setImages([]);
       this.reset();
     }
 
-    pack(r, g, b) { return (0xff000000 | (b << 16) | (g << 8) | r) >>> 0; }
-    col(c) { return this.pal32[(num(c, 0) | 0) & 63]; }
+    pack(r, g, b) { return 0xff000000 | (b << 16) | (g << 8) | r; }
+    // Color of the API -> framebuffer format (with alpha). d: palette index used when c is not a number
+    // (in RGBA mode, the same color with alpha 255)
+    col(c, d) {
+      if (typeof c !== 'number' || c !== c) return this.pal32[d || 0];
+      return this.rgba ? rgbaToFB(c) : this.pal32[(c | 0) & 63];
+    }
+    // Color value of the API for palette index i in the current mode (console overlays: errors, meters)
+    pcol(i) {
+      if (!this.rgba) return i;
+      const p = this.palRGB;
+      return p[i * 3] * 16777216 + p[i * 3 + 1] * 65536 + p[i * 3 + 2] * 256 + 255;
+    }
+    setMode(rgba) { this.rgba = !!rgba; }
+    // Next generation of the texel cache (call once per triangle / billboard that shades texels)
+    nextGen() {
+      if (++this.tcGen >= 0x40000000) { this.tcG.fill(0); this.tcGen = 1; }
+      return this.tcGen;
+    }
 
     reset() {
       this.m = new Float64Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]);
@@ -162,11 +232,19 @@
     }
 
     // ======================= 2D =======================
-    cls(c) { this.fb.fill(this.col(c)); this.zb.fill(0); this.tris = 0; }
+    // cls: only the RGB of the color (the screen is always opaque)
+    cls(c) { this.fb.fill(this.rgba ? this.col(c) | 0xFF000000 : this.col(c)); this.zb.fill(0); this.tris = 0; }
+
+    // one pixel of color col (framebuffer format) at index i, with blending
+    plot(i, col) {
+      const a = col >>> 24;
+      if (a === 255) this.fb[i] = col;
+      else if (a) this.fb[i] = blend(this.fb[i], col, a);
+    }
 
     pset(x, y, c) {
       x = Math.floor(num(x, 0)); y = Math.floor(num(y, 0));
-      if (x >= 0 && y >= 0 && x < this.w && y < this.h) this.fb[y * this.w + x] = this.col(c);
+      if (x >= 0 && y >= 0 && x < this.w && y < this.h) this.plot(y * this.w + x, this.col(c));
     }
 
     pget(x, y) {
@@ -174,6 +252,7 @@
       if (x < 0 || y < 0 || x >= this.w || y >= this.h) return 0;
       const v = this.fb[y * this.w + x];
       const r = v & 255, g = (v >> 8) & 255, b = (v >> 16) & 255;
+      if (this.rgba) return r * 16777216 + g * 65536 + b * 256 + 255;
       return (Math.round(r / 85) << 4) | (Math.round(g / 85) << 2) | Math.round(b / 85);
     }
 
@@ -183,7 +262,10 @@
       if (x0 < 0) x0 = 0; if (x1 >= this.w) x1 = this.w - 1;
       if (x0 > x1) return;
       const o = y * this.w;
-      this.fb.fill(col, o + x0, o + x1 + 1);
+      const fb = this.fb, a = col >>> 24;
+      if (a === 255) { fb.fill(col, o + x0, o + x1 + 1); return; }
+      if (!a) return;
+      for (let i = o + x0, e = o + x1; i <= e; i++) fb[i] = blend(fb[i], col, a);
     }
 
     line(x0, y0, x1, y1, c) {
@@ -202,11 +284,14 @@
       let ax = Math.floor(x0 + dx * t0), ay = Math.floor(y0 + dy * t0);
       const bx = Math.floor(x0 + dx * t1), by = Math.floor(y0 + dy * t1);
       const col = this.col(c), fb = this.fb, w = this.w;
+      const a = col >>> 24, opaque = a === 255;
+      if (!a) return;
       const sx = ax < bx ? 1 : -1, sy = ay < by ? 1 : -1;
       const ddx = Math.abs(bx - ax), ddy = -Math.abs(by - ay);
       let err = ddx + ddy;
       for (;;) {
-        fb[ay * w + ax] = col;
+        const i = ay * w + ax;
+        fb[i] = opaque ? col : blend(fb[i], col, a);
         if (ax === bx && ay === by) break;
         const e2 = 2 * err;
         if (e2 >= ddy) { err += ddy; ax += sx; }
@@ -220,7 +305,8 @@
       const x1 = Math.min(this.w, x + w), y1 = Math.min(this.h, y + h);
       if (x0 >= x1 || y0 >= y1) return;
       const col = this.col(c);
-      for (let yy = y0; yy < y1; yy++) this.fb.fill(col, yy * this.w + x0, yy * this.w + x1);
+      if ((col >>> 24) === 255) { for (let yy = y0; yy < y1; yy++) this.fb.fill(col, yy * this.w + x0, yy * this.w + x1); return; }
+      for (let yy = y0; yy < y1; yy++) this.hspan(x0, x1 - 1, yy, col);
     }
 
     rect(x, y, w, h, c) {
@@ -228,11 +314,11 @@
       if (w <= 0 || h <= 0) return;
       const col = this.col(c);
       this.hspan(x, x + w - 1, y, col);
-      this.hspan(x, x + w - 1, y + h - 1, col);
+      if (h > 1) this.hspan(x, x + w - 1, y + h - 1, col);
       for (let yy = Math.max(0, y + 1); yy < Math.min(this.h, y + h - 1); yy++) {
-        if (x >= 0 && x < this.w) this.fb[yy * this.w + x] = col;
+        if (x >= 0 && x < this.w) this.plot(yy * this.w + x, col);
         const xr = x + w - 1;
-        if (xr >= 0 && xr < this.w) this.fb[yy * this.w + xr] = col;
+        if (w > 1 && xr >= 0 && xr < this.w) this.plot(yy * this.w + xr, col);
       }
     }
 
@@ -240,12 +326,26 @@
       cx = Math.floor(num(cx, 0)); cy = Math.floor(num(cy, 0)); r = Math.floor(Math.abs(num(r, 0)));
       if (r > 4096) r = 4096;
       const col = this.col(c);
+      if (!(col >>> 24)) return;
+      const opaque = (col >>> 24) === 255;
       let x = r, y = 0, d = 1 - r;
+      // translucent: each pixel only once (filled: the widest span of each row; outline: no repeated points)
+      const ext = fill && !opaque ? new Int32Array(2 * r + 1).fill(-1) : null;
+      const seen = !fill && !opaque ? new Set() : null;
       const plot = (px, py) => {
-        if (px >= 0 && py >= 0 && px < this.w && py < this.h) this.fb[py * this.w + px] = col;
+        if (px >= 0 && py >= 0 && px < this.w && py < this.h) {
+          const i = py * this.w + px;
+          if (opaque) this.fb[i] = col;
+          else if (!seen.has(i)) { seen.add(i); this.fb[i] = blend(this.fb[i], col, col >>> 24); }
+        }
       };
       while (x >= y) {
-        if (fill) {
+        if (ext) {
+          if (ext[r + y] < x) ext[r + y] = x;
+          if (ext[r - y] < x) ext[r - y] = x;
+          if (ext[r + x] < y) ext[r + x] = y;
+          if (ext[r - x] < y) ext[r - x] = y;
+        } else if (fill) {
           this.hspan(cx - x, cx + x, cy + y, col); this.hspan(cx - x, cx + x, cy - y, col);
           this.hspan(cx - y, cx + y, cy + x, col); this.hspan(cx - y, cx + y, cy - x, col);
         } else {
@@ -255,11 +355,13 @@
         y++;
         if (d < 0) d += 2 * y + 1; else { x--; d += 2 * (y - x) + 1; }
       }
+      if (ext) for (let k = 0; k <= 2 * r; k++) if (ext[k] >= 0) this.hspan(cx - ext[k], cx + ext[k], cy - r + k, col);
     }
 
     tri2d(x0, y0, x1, y1, x2, y2, c) {
       // Reuses the 3D rasterizer with no effective depth test (w = +inf)
-      this.raster(num(x0, 0), num(y0, 0), Infinity, num(x1, 0), num(y1, 0), Infinity, num(x2, 0), num(y2, 0), Infinity, this.col(c), true);
+      const col = this.col(c);
+      if (col >>> 24) this.raster(num(x0, 0), num(y0, 0), Infinity, num(x1, 0), num(y1, 0), Infinity, num(x2, 0), num(y2, 0), Infinity, col, true);
     }
 
     // Default text scale: 2 at 640x480, 1 at low resolutions
@@ -271,9 +373,11 @@
       const fo = this.fontSel;
       const sc = Math.max(1, Math.min(16, num(scale, fo ? 1 : this.defaultScale()) | 0));
       x = Math.floor(num(x, 0)); y = Math.floor(num(y, 0));
-      const tint = c === undefined || c === null ? -1 : (num(c, 63) | 0) & 63;
-      const col = this.col(tint < 0 ? 63 : tint);
+      // tint: the color of the text (framebuffer format), or null to use the colors of a custom font
+      const tint = c === undefined || c === null ? null : this.col(c, 63);
+      const col = tint === null ? this.pal32[63] : tint;
       const F = this.font, fb = this.fb, W = this.w, H = this.h;
+      const ca = col >>> 24, opaque = ca === 255;
       const line = fo ? (fo.ch + fo.gap) * sc : F.line * sc;
       let cx = x, maxw = 0;
       for (const chr of s) {
@@ -291,7 +395,7 @@
             for (let k = 0; k < 3 * sc; k++) {
               if (row & (4 >> ((k / sc) | 0))) {
                 const px = cx + k;
-                if (px >= 0 && px < W) fb[py * W + px] = col;
+                if (px >= 0 && px < W && ca) { const i = py * W + px; fb[i] = opaque ? col : blend(fb[i], col, ca); }
               }
             }
           }
@@ -314,7 +418,7 @@
       for (let i = 0; i < n; i++) {           // actual width of each letter: up to its last painted column
         const ox = (i % cols) * cw, oy = Math.floor(i / cols) * ch;
         let w = 0;
-        for (let yy = 0; yy < ch; yy++) for (let xx = cw - 1; xx >= w; xx--) if (im.px[(oy + yy) * im.w + ox + xx] !== 255) { w = xx + 1; break; }
+        for (let yy = 0; yy < ch; yy++) for (let xx = cw - 1; xx >= w; xx--) if (im.px[(oy + yy) * im.w + ox + xx] >>> 24) { w = xx + 1; break; }
         widths[i] = w;
       }
       this.fontSel = { im, cw, ch, first, gap: Math.max(0, Math.min(16, gap)), mono: !!mono, n, cols, widths };
@@ -328,16 +432,21 @@
       const { im, cw, ch } = fo, ox = (i % fo.cols) * cw, oy = Math.floor(i / fo.cols) * ch;
       let adv = fo.mono || code === 32 ? cw : fo.widths[i];
       if (code === 32 && !fo.mono && !fo.widths[i]) adv = (cw + 1) >> 1;
-      const W = this.w, H = this.h, fb = this.fb, pal = this.pal32, tc = tint >= 0 ? pal[tint] : 0;
-      if (x < W && y < H && x + cw * sc > 0 && y + ch * sc > 0) {
+      // tint (framebuffer format) or null: RGB of the tint, alpha = texel alpha * tint alpha
+      const tinted = tint !== null, W = this.w, H = this.h, fb = this.fb, trgb = tinted ? tint & 0xFFFFFF : 0, ta = tinted ? tint >>> 24 : 255;
+      if (x < W && y < H && x + cw * sc > 0 && y + ch * sc > 0 && ta) {
         for (let py = 0; py < ch * sc; py++) {
           const yy = y + py;
           if (yy < 0 || yy >= H) continue;
           const row = (oy + ((py / sc) | 0)) * im.w + ox;
           for (let px = 0; px < cw * sc; px++) {
-            const v = im.px[row + ((px / sc) | 0)], xx = x + px;
-            if (v === 255 || xx < 0 || xx >= W) continue;
-            fb[yy * W + xx] = tint >= 0 ? tc : pal[v & 63];
+            let v = im.px[row + ((px / sc) | 0)];
+            const xx = x + px;
+            let a = v >>> 24;
+            if (!a || xx < 0 || xx >= W) continue;
+            if (tinted) { if (ta !== 255) { a = mulA(a, ta); if (!a) continue; } v = trgb | (a << 24); }
+            const i = yy * W + xx;
+            fb[i] = a === 255 ? v : blend(fb[i], v, a);
           }
         }
       }
@@ -345,7 +454,7 @@
     }
 
     // ---- Sprites and images ----
-    // They all use the same format: {w, h, px: Uint8Array of palette indices, 255 = transparent}
+    // They all use the same format: {w, h, px: Int32Array in framebuffer format (with alpha, 0 = transparent)}
     sprdef(id, w, data, pal) {
       id = num(id, -1) | 0;
       if (id < 0 || id >= MAX_SPRITES) throw new Error('sprite id out of range (0-' + (MAX_SPRITES - 1) + ')');
@@ -356,16 +465,17 @@
       if (data.length % w !== 0) throw new Error(`sprdef: ${data.length} pixels is not a multiple of the width ${w}`);
       const h = data.length / w;
       if (h > 128) throw new Error('sprite too tall');
-      const px = new Uint8Array(data.length);
+      const px = new Int32Array(data.length);
       for (let i = 0; i < data.length; i++) {
         const ch = data[i];
-        if (ch === '.') { px[i] = 255; continue; }
+        if (ch === '.') continue;
         const k = parseInt(ch, 16);
         if (isNaN(k)) throw new Error(`sprdef: invalid character '${ch}' (use 0-9, a-f or .)`);
         const c = Array.isArray(pal) ? pal[k] : k;
-        px[i] = typeof c === 'number' ? (c | 0) & 63 : 255;
+        const v = typeof c === 'number' ? this.col(c) : 0;
+        px[i] = v >>> 24 ? v : 0;   // fully transparent pixels are always 0
       }
-      this.sprites[id] = { w, h, px, cw: w, ch: h };
+      this.sprites[id] = indexImage({ w, h, px, cw: w, ch: h });
     }
 
     spr(id, x, y, scale, flip) {
@@ -375,16 +485,26 @@
       this.blitRegion(s, 0, 0, s.w, s.h, x, y, s.w * sc, s.h * sc, flip);
     }
 
+    // Cartridge images: {name, w, h, px} with palette indices (255 = transparent) or {name, w, h, rgba} (bytes).
+    // VRAM: 1 byte per pixel in palette cartridges, 4 in RGBA cartridges (call setMode first).
     setImages(list) {
       this.fontSel = null;
       this.images = [];
       this.imageByName = new Map();
       let total = 0;
-      for (const im of list || []) total += im.w * im.h;
+      for (const im of list || []) total += im.w * im.h * (this.rgba ? 4 : 1);
       if (total > VRAM_LIMIT) throw new Error(`the images do not fit in VRAM (${(total / 1048576).toFixed(1)} of 64 MB)`);
       this.imageVram = this.vramUsed = total;
       for (const im of list || []) {
-        const o = { name: im.name, w: im.w, h: im.h, px: im.px, cw: im.w, ch: im.h };
+        const n = im.w * im.h, px = new Int32Array(n);
+        if (im.rgba) {
+          const b = im.rgba;
+          for (let i = 0, j = 0; i < n; i++, j += 4) if (b[j + 3]) px[i] = b[j] | (b[j + 1] << 8) | (b[j + 2] << 16) | (b[j + 3] << 24);
+        } else {
+          const src = im.px, pal = this.pal32;
+          for (let i = 0; i < n; i++) if (src[i] !== 255) px[i] = pal[src[i] & 63];
+        }
+        const o = indexImage({ name: im.name, w: im.w, h: im.h, px, cw: im.w, ch: im.h });
         this.images.push(o);
         this.imageByName.set(im.name, o);
       }
@@ -431,7 +551,7 @@
       dx = Math.floor(num(dx, 0)); dy = Math.floor(num(dy, 0));
       dw = Math.round(dw); dh = Math.round(dh);
       if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || dw > 8192 || dh > 8192) return;
-      const W = this.w, H = this.h, fb = this.fb, pal = this.pal32, px = im.px, iw = im.w, ih = im.h;
+      const W = this.w, H = this.h, fb = this.fb, px = im.px, iw = im.w, ih = im.h;
       const x0 = Math.max(0, dx), x1 = Math.min(W, dx + dw), y0 = Math.max(0, dy), y1 = Math.min(H, dy + dh);
       if (x0 >= x1 || y0 >= y1) return;
       const fl = !!flip && flip !== 0;
@@ -448,11 +568,22 @@
         const v = sy + (((y - dy) * sh / dh) | 0);
         if (v < 0 || v >= ih) continue;
         const row = v * iw, o = y * W;
+        if (im.solid) {           // only opaque or fully transparent (0) pixels
+          for (let x = x0; x < x1; x++) {
+            const u = cols[x - x0];
+            if (u < 0) continue;
+            const c = px[row + u];
+            if (c !== 0) fb[o + x] = c;
+          }
+          continue;
+        }
         for (let x = x0; x < x1; x++) {
           const u = cols[x - x0];
           if (u < 0) continue;
           const c = px[row + u];
-          if (c !== 255) fb[o + x] = pal[c];
+          const a = c >>> 24;
+          if (a === 255) fb[o + x] = c;
+          else if (a) fb[o + x] = blend(fb[o + x], c, a);
         }
       }
     }
@@ -495,6 +626,11 @@
       this.fogOn = true;
       this.fogNear = num(near, 10);
       this.fogFar = Math.max(this.fogNear + 0.001, num(far, 40));
+      if (this.rgba) {
+        const v = Math.floor(c) >>> 0;
+        this.fogR = v >>> 24; this.fogG = (v >>> 16) & 255; this.fogB = (v >>> 8) & 255;
+        return;
+      }
       const p = this.palRGB, i = ((c | 0) & 63) * 3;
       this.fogR = p[i]; this.fogG = p[i + 1]; this.fogB = p[i + 2];
     }
@@ -538,7 +674,7 @@
       let rx = 0, ry = 0, rw = im.w, rh = im.h;
       if (n !== undefined && n !== null) { [rx, ry] = this.cell(im, n); rw = im.cw; rh = im.ch; }
       const pw = (rw & (rw - 1)) === 0 && (rh & (rh - 1)) === 0;
-      this.tex = { im, px: im.px, iw: im.w, rx, ry, rw, rh, pow2: pw, ru: 1, rv: 1 };
+      this.tex = { im, px: im.px, idx: im.idx || null, pal: im.pal || null, iw: im.w, rx, ry, rw, rh, pow2: pw, ru: 1, rv: 1 };
     }
     setTexRepeat(ru, rv) {
       if (!this.tex) return;
@@ -546,9 +682,10 @@
       this.tex.rv = num(rv, this.tex.ru);
     }
 
-    // Triangle in model coordinates (optional u, v in 0..1 of the texture)
+    // Triangle in model coordinates (optional u, v in 0..1 of the texture). c: color of the API (white by default)
     tri3(ax, ay, az, bx, by, bz, cx, cy, cz, c, uv) {
       this.sent++;
+      c = this.col(c, 63);
       const m = this.m;
       this.triWorld(
         m[0] * ax + m[1] * ay + m[2] * az + m[3], m[4] * ax + m[5] * ay + m[6] * az + m[7], m[8] * ax + m[9] * ay + m[10] * az + m[11],
@@ -557,6 +694,7 @@
         c, uv, 0);
     }
 
+    // c: color in framebuffer format, or colors: one per triangle (Int32Array in framebuffer format)
     drawTris(t, c, colors, uv) {
       this.sent += t.length / 9;
       const m = this.m;
@@ -572,19 +710,19 @@
       }
     }
 
-    prim(name, c) { const p = this.prims[name]; this.drawTris(p.t, c, null, p.uv); }
+    prim(name, c) { const p = this.prims[name]; this.drawTris(p.t, this.col(c, 63), null, p.uv); }
 
     mkmesh(data, uvdata) {
       if (!Array.isArray(data) || data.length % 10 !== 0 || data.length === 0) throw new Error('glMkMesh: expected groups of 10 numbers (x1,y1,z1,x2,y2,z2,x3,y3,z3,c)');
       const n = data.length / 10;
       if (n > MAX_MESH_TRIS) throw new Error('glMkMesh: too many triangles (max ' + MAX_MESH_TRIS + ')');
       if (this.meshes.length >= MAX_MESHES) throw new Error('glMkMesh: too many meshes (max ' + MAX_MESHES + ')');
-      const bytes = meshBytes(n, !!uvdata);
+      const bytes = meshBytes(n, !!uvdata, this.rgba);
       if (this.vramUsed + bytes > VRAM_LIMIT) throw new Error(`glMkMesh: out of VRAM (${(this.vramUsed / 1048576).toFixed(1)} of 64 MB used, the mesh needs ${(bytes / 1048576).toFixed(1)} MB)`);
-      const t = new Float32Array(n * 9), cols = new Uint8Array(n);
+      const t = new Float32Array(n * 9), cols = new Int32Array(n);
       for (let i = 0; i < n; i++) {
         for (let j = 0; j < 9; j++) t[i * 9 + j] = num(data[i * 10 + j], 0);
-        cols[i] = (num(data[i * 10 + 9], 63) | 0) & 63;
+        cols[i] = this.col(data[i * 10 + 9], 63);
       }
       let uv = null;
       if (uvdata) {
@@ -602,7 +740,7 @@
       // glModel meshes with a texture always use it (and then the previous one is restored)
       const prevTex = this.tex;
       if (ms.img) this.setTexture(ms.img);
-      if (typeof c === 'number') this.drawTris(ms.t, c, null, ms.uv); else this.drawTris(ms.t, 0, ms.cols, ms.uv);
+      if (typeof c === 'number') this.drawTris(ms.t, this.col(c, 63), null, ms.uv); else this.drawTris(ms.t, 0, ms.cols, ms.uv);
       this.tex = prevTex;
     }
 
@@ -611,12 +749,15 @@
       const m = (this.models || []).find(x => x.name === name);
       if (!m) throw new Error(`no such model: '${name}'` + (this.models && this.models.length ? ' (available: ' + this.models.map(x => x.name).join(', ') + ')' : ' (this cartridge has no models)'));
       if (this.meshes.length + m.frames > MAX_MESHES) throw new Error('glModel: too many meshes (max ' + MAX_MESHES + ')');
-      const bytes = meshBytes(m.nt, !!m.uv) * m.frames;
+      const bytes = meshBytes(m.nt, !!m.uv, this.rgba) * m.frames;
       if (this.vramUsed + bytes > VRAM_LIMIT) throw new Error(`glModel: out of VRAM (${(this.vramUsed / 1048576).toFixed(1)} of 64 MB used, the model needs ${(bytes / 1048576).toFixed(1)} MB)`);
       const img = m.image ? this.images.findIndex(im => im.name === m.image) + 1 : 0;
-      const ids = [];
+      const ids = [], conv = new Map();
       for (const fr of R64.buildModel(m, op)) {
-        this.meshes.push({ t: fr.t, cols: fr.cols, uv: fr.uv, img: img || 0 });
+        // per-triangle palette colors of the model -> framebuffer format (the same in both modes)
+        let cols = conv.get(fr.cols);
+        if (!cols) { cols = Int32Array.from(fr.cols, i => this.pal32[i & 63]); conv.set(fr.cols, cols); }
+        this.meshes.push({ t: fr.t, cols, uv: fr.uv, img: img || 0 });
         ids.push(this.meshes.length - 1);
       }
       this.vramUsed += bytes;
@@ -658,24 +799,29 @@
         ft = ((vaz + vbz + vcz) / 3 - this.fogNear) / (this.fogFar - this.fogNear);
         ft = ft < 0 ? 0 : ft > 1 ? 1 : ft;
       }
-      const p = this.palRGB;
       const tex = uv ? this.tex : null;
       let col = 0;
       if (tex) {
-        // table of 64 colors already lit and fogged: one lookup per pixel
-        const tbl = this.texTable;
-        const fr = this.fogR, fg = this.fogG, fb = this.fogB;
-        for (let i = 0, j = 0; i < 64; i++, j += 3) {
-          const r = p[j] * k, g = p[j + 1] * k, b = p[j + 2] * k;
-          tbl[i] = this.pack((r + (fr - r) * ft) | 0, (g + (fg - g) * ft) | 0, (b + (fb - b) * ft) | 0);
+        // texels are lit and fogged as they are drawn (cached per triangle): k and ft go to rasterTex
+        this.shK = k; this.shFt = ft;
+        if (k !== 1 || ft !== 0) {
+          if (tex.idx) {
+            // indexed texture: its whole color list lit and fogged, one lookup per texel
+            const pal = tex.pal, tbl = this.texTbl, fr = this.fogR, fg = this.fogG, fb = this.fogB;
+            for (let i = 0; i < pal.length; i++) {
+              const c = pal[i], r = (c & 255) * k, g = ((c >>> 8) & 255) * k, b = ((c >>> 16) & 255) * k;
+              tbl[i] = ((c & 0xFF000000) | (((b + (fb - b) * ft) | 0) << 16) | (((g + (fg - g) * ft) | 0) << 8) | ((r + (fr - r) * ft) | 0));
+            }
+          } else this.nextGen();
         }
       } else {
-        const ci = ((num(c, 63) | 0) & 63) * 3;
-        let r = p[ci] * k, g = p[ci + 1] * k, b = p[ci + 2] * k;
+        // c: color in framebuffer format; lighting and fog change only the RGB
+        let r = (c & 255) * k, g = ((c >>> 8) & 255) * k, b = ((c >>> 16) & 255) * k;
         r += (this.fogR - r) * ft; g += (this.fogG - g) * ft; b += (this.fogB - b) * ft;
-        col = this.pack(r | 0, g | 0, b | 0);
+        col = (c & 0xFF000000) | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
       }
       this.tris++;
+      if (!tex && !(col >>> 24)) return;   // fully transparent: nothing is drawn
 
       // texture coordinates in texels (includes repetition)
       let ua = 0, va = 0, ub = 0, vb = 0, uc = 0, vc = 0;
@@ -729,7 +875,7 @@
       if (maxx < 0 || minx >= W) return;
       const dy02 = y2 - y0;
       if (!(dy02 > 0)) return;
-      const fb = this.fb, zb = this.zb;
+      const fb = this.fb, zb = this.zb, a = col >>> 24, opaque = a === 255;
       const ys = Math.max(0, Math.ceil(y0 - 0.5)), ye = Math.min(H, Math.ceil(y2 - 0.5));
       const dy01 = y1 - y0, dy12 = y2 - y1;
       for (let y = ys; y < ye; y++) {
@@ -746,12 +892,22 @@
         if (xs >= xe) continue;
         let i = y * W + xs;
         const iend = y * W + xe;
-        if (noZ) { fb.fill(col, i, iend); continue; }
+        if (noZ) {
+          if (opaque) fb.fill(col, i, iend);
+          else for (; i < iend; i++) fb[i] = blend(fb[i], col, a);
+          continue;
+        }
         const span = xb - xa;
         const dw = span > 0 ? (wb - wa) / span : 0;
         let w = wa + (xs + 0.5 - xa) * dw;
-        for (; i < iend; i++, w += dw) {
-          if (w > zb[i]) { zb[i] = w; fb[i] = col; }
+        if (opaque) {
+          for (; i < iend; i++, w += dw) {
+            if (w > zb[i]) { zb[i] = w; fb[i] = col; }
+          }
+        } else {
+          for (; i < iend; i++, w += dw) {
+            if (w > zb[i]) { zb[i] = w; fb[i] = blend(fb[i], col, a); }
+          }
         }
       }
     }
@@ -768,8 +924,13 @@
       if (Math.max(x0, x1, x2) < 0 || Math.min(x0, x1, x2) >= W) return;
       const dy02 = y2 - y0;
       if (!(dy02 > 0)) return;
-      const fb = this.fb, zb = this.zb, tbl = this.texTable;
+      const fb = this.fb, zb = this.zb;
       const px = tex.px, iw = tex.iw, rx = tex.rx, ry = tex.ry, rw = tex.rw, rh = tex.rh, pow2 = tex.pow2;
+      // light and fog of the texels: out = (int)(c*k + (fog - c*k)*ft) per channel, cached by texel value
+      const K = this.shK, FT = this.shFt, shade = K !== 1 || FT !== 0;
+      const tidx = shade ? tex.idx : null, tbl = this.texTbl;
+      const fr = this.fogR, fg = this.fogG, fbl = this.fogB;
+      const cK = this.tcK, cV = this.tcV, cG = this.tcG, gen = this.tcGen;
       const mw = rw - 1, mh = rh - 1;
       const ys = Math.max(0, Math.ceil(y0 - 0.5)), ye = Math.min(H, Math.ceil(y2 - 0.5));
       const dy01 = y1 - y0, dy12 = y2 - y1;
@@ -807,8 +968,25 @@
             if (ww > zb[i]) {
               let tu = Math.floor(u), tv = Math.floor(v);
               if (pow2) { tu &= mw; tv &= mh; } else { tu %= rw; if (tu < 0) tu += rw; tv %= rh; if (tv < 0) tv += rh; }
-              const c = px[(ry + tv) * iw + rx + tu];
-              if (c !== 255) { zb[i] = ww; fb[i] = tbl[c]; }
+              let c;
+              if (tidx) {
+                c = tbl[tidx[(ry + tv) * iw + rx + tu]];
+              } else {
+                c = px[(ry + tv) * iw + rx + tu];
+              }
+              const a = c >>> 24;
+              if (!a) continue;
+              if (shade && !tidx) {
+                const h = Math.imul(c, -1640531535) >>> 24;
+                if (cG[h] === gen && cK[h] === c) c = cV[h];
+                else {
+                  const r = (c & 255) * K, g = ((c >>> 8) & 255) * K, b = ((c >>> 16) & 255) * K;
+                  const lit = ((c & 0xFF000000) | (((b + (fbl - b) * FT) | 0) << 16) | (((g + (fg - g) * FT) | 0) << 8) | ((r + (fr - r) * FT) | 0));
+                  cK[h] = c; cV[h] = lit; cG[h] = gen; c = lit;
+                }
+              }
+              zb[i] = ww;
+              fb[i] = a === 255 ? c : blend(fb[i], c, a);
             }
           }
           x += n; w = w1n; ss = s1n; tt = t1n; u0 = u1; v0 = v1;
@@ -846,12 +1024,18 @@
       const bx = hw + b[0] * f / b[2], by = hh - b[1] * f / b[2], bw = 1 / b[2];
       const steps = Math.min(2048, Math.ceil(Math.max(Math.abs(bx - ax), Math.abs(by - ay))) + 1);
       const col = this.col(c), W = this.w, H = this.h, fb = this.fb, zb = this.zb;
+      const al = col >>> 24, opaque = al === 255;
+      if (!al) return;
+      let last = -1;
       for (let i = 0; i < steps; i++) {
         const t = steps > 1 ? i / (steps - 1) : 0;
         const px = Math.floor(ax + (bx - ax) * t), py = Math.floor(ay + (by - ay) * t);
         if (px < 0 || py < 0 || px >= W || py >= H) continue;
         const w = aw + (bw - aw) * t, k = py * W + px;
-        if (w >= zb[k]) { zb[k] = w; fb[k] = col; }
+        if (opaque) { if (w >= zb[k]) { zb[k] = w; fb[k] = col; } continue; }
+        if (k === last) continue;   // translucent: each pixel once (the first sample)
+        last = k;
+        if (w >= zb[k]) { zb[k] = w; fb[k] = blend(fb[k], col, al); }
       }
     }
 
@@ -882,24 +1066,53 @@
       const w = 1 / v[2], W = this.w, H = this.h, fb = this.fb, zb = this.zb;
       let fogT = 0;
       if (this.fogOn) fogT = Math.max(0, Math.min(1, (v[2] - this.fogNear) / (this.fogFar - this.fogNear)));
-      const p = this.palRGB;
-      let cache = this.pal32;
-      if (fogT > 0) {
-        cache = this.fogCache || (this.fogCache = new Uint32Array(64));
-        for (let k = 0; k < 64; k++) {
-          const r = p[k * 3], g = p[k * 3 + 1], b = p[k * 3 + 2];
-          cache[k] = this.pack((r + (this.fogR - r) * fogT) | 0, (g + (this.fogG - g) * fogT) | 0, (b + (this.fogB - b) * fogT) | 0);
+      // fog per texel: out = (int)(c + (fog - c)*fogT); a table for images with few colors, otherwise cached by texel value
+      const fr = this.fogR, fg = this.fogG, fbl = this.fogB;
+      const tidx = fogT > 0 ? s.idx : null, tbl = this.texTbl;
+      if (tidx) {
+        const pal = s.pal;
+        for (let i = 0; i < pal.length; i++) {
+          const c = pal[i], r = c & 255, g = (c >>> 8) & 255, b = (c >>> 16) & 255;
+          tbl[i] = (c & 0xFF000000) | (((b + (fbl - b) * fogT) | 0) << 16) | (((g + (fg - g) * fogT) | 0) << 8) | ((r + (fr - r) * fogT) | 0);
         }
       }
+      const fog = fogT > 0 && !tidx, gen = fog ? this.nextGen() : 0, cK = this.tcK, cV = this.tcV, cG = this.tcG;
       const px = s.px, iw = s.w;
+      if (s.solid && !fog) {     // fast path: only opaque or transparent texels, without fog or fogged by the table
+        const src = tidx ? tidx : px, map = tidx ? tbl : null;
+        for (let py = Math.max(0, y0); py < Math.min(H, y1); py++) {
+          const sy = ry + Math.min(rh - 1, ((py - y0) * rh / (y1 - y0)) | 0);
+          for (let qx = Math.max(0, x0); qx < Math.min(W, x1); qx++) {
+            const sx = rx + Math.min(rw - 1, ((qx - x0) * rw / (x1 - x0)) | 0);
+            const c = map ? map[src[sy * iw + sx]] : src[sy * iw + sx];
+            if (!(c >>> 24)) continue;
+            const k = py * W + qx;
+            if (w > zb[k]) { zb[k] = w; fb[k] = c; }
+          }
+        }
+        return;
+      }
       for (let py = Math.max(0, y0); py < Math.min(H, y1); py++) {
         const sy = ry + Math.min(rh - 1, ((py - y0) * rh / (y1 - y0)) | 0);
         for (let qx = Math.max(0, x0); qx < Math.min(W, x1); qx++) {
           const sx = rx + Math.min(rw - 1, ((qx - x0) * rw / (x1 - x0)) | 0);
-          const c = px[sy * iw + sx];
-          if (c === 255) continue;
+          let c = tidx ? tbl[tidx[sy * iw + sx]] : px[sy * iw + sx];
+          const a = c >>> 24;
+          if (!a) continue;
           const k = py * W + qx;
-          if (w > zb[k]) { zb[k] = w; fb[k] = cache[c]; }
+          if (w > zb[k]) {
+            if (fog) {
+              const h = Math.imul(c, -1640531535) >>> 24;
+              if (cG[h] === gen && cK[h] === c) c = cV[h];
+              else {
+                const r = c & 255, g = (c >>> 8) & 255, b = (c >>> 16) & 255;
+                const lit = ((c & 0xFF000000) | (((b + (fbl - b) * fogT) | 0) << 16) | (((g + (fg - g) * fogT) | 0) << 8) | ((r + (fr - r) * fogT) | 0));
+                cK[h] = c; cV[h] = lit; cG[h] = gen; c = lit;
+              }
+            }
+            zb[k] = w;
+            fb[k] = a === 255 ? c : blend(fb[k], c, a);
+          }
         }
       }
     }

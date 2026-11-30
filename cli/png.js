@@ -90,14 +90,15 @@ function encodePNG(w, h, rgba) {
     chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
 }
 
-// Reads all the PNGs of a folder as cartridge images
+// Reads all the PNGs of a folder as cartridge images {name, w, h, rgba}: R64.compile keeps them as RGBA
+// (RGBA cartridges) or converts them to the 64-color palette ("-- colors: palette")
 function loadImageDir(dir, R64) {
   const fs = require('fs'), path = require('path');
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return [];
   return fs.readdirSync(dir).filter(f => /\.png$/i.test(f)).sort().map(f => {
     let img;
     try { img = decodePNG(fs.readFileSync(path.join(dir, f))); } catch (e) { throw new Error(`${path.join(dir, f)}: ${e.message}`); }
-    return { name: R64.imageName(f), w: img.w, h: img.h, px: R64.quantizeRGBA(img.w, img.h, img.rgba) };
+    return { name: R64.imageName(f), w: img.w, h: img.h, rgba: img.rgba };
   });
 }
 

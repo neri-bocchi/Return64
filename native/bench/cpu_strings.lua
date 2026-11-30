@@ -1,4 +1,5 @@
 -- title: Bench: CPU strings
+-- colors: palette
 -- For r64n bench: the CPU at its limit building strings (concatenation, string.format, sub, find).
 local last = ""
 function update()

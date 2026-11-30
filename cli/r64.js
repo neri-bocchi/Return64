@@ -98,12 +98,12 @@ function main() {
         if (!src) return usage();
         const rom = compileFile(src, imgDir);
         const bytes = R64.encodeROM(rom);
+        if (bytes.length > R64.ROM_MAX_BYTES) throw new Error(`the ROM is ${(bytes.length / 1048576).toFixed(1)} MB; the maximum is ${R64.ROM_MAX_BYTES / 1048576} MB`);
         const dst = out || src.replace(/\.lua$/, '') + '.r64';
         fs.writeFileSync(dst, bytes);
-        console.log(`OK  ${dst}  "${rom.title}"  ${bytes.length} bytes, ${rom.w}x${rom.h} at ${rom.fps} fps` +
+        console.log(`OK  ${dst}  "${rom.title}"  ${bytes.length} bytes, ${rom.w}x${rom.h} at ${rom.fps} fps, ${rom.colors === 'rgba' ? 'RGBA' : 'palette'} colors` +
           (rom.images.length ? `, images: ${rom.images.map(i => `${i.name} (${i.w}x${i.h})`).join(', ')}` : '') +
           (rom.models.length ? `, models: ${rom.models.map(m => `${m.name} (${m.nt} triangles${m.frames > 1 ? `, ${m.frames} frames` : ''}${m.uv ? ', textured' : ''})`).join(', ')}` : ''));
-        if (bytes.length > R64.ROM_MAX_BYTES) console.warn('WARNING: the ROM is over the recommended limit of 1 MB');
         break;
       }
       case 'run': {
@@ -146,7 +146,8 @@ function main() {
       case 'export': {
         const out = arg(args, '-o');
         const rom = loadRom(args[0], imgOpt);
-        const bytes = R64.encodeROM(rom);
+        // a .r64 goes as it is (R64 ASM cartridges carry no source code to rebuild them from)
+        const bytes = args[0].endsWith('.r64') ? new Uint8Array(fs.readFileSync(args[0])) : R64.encodeROM(rom);
         const dst = out || args[0].replace(/\.(r64|lua)$/, '') + '.html';
         fs.writeFileSync(dst, exportHTML(bytes, rom.title));
         console.log(`OK  ${dst}  (open it in any browser, even on a phone)`);

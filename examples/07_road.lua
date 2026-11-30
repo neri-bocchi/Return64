@@ -24,7 +24,7 @@ local KMH = 216          -- meters per frame to km/h
 local VLOW, VHIGH = 1.1, 1.7      -- top speed in each gear (238 and 367 km/h)
 local DRIFT = 3.2        -- how much a curve pushes outwards (times speed squared)
 
-local function C(r, g, b) return r * 16 + g * 4 + b end
+local function C(r, g, b) return rgb(r * 85, g * 85, b * 85) end   -- channels 0-3, like the old palette levels
 local DGRAY = C(1, 1, 1)
 
 -- ================= themes =================

@@ -6,13 +6,19 @@ It is the Return64 console built as a **native C program**, with no browser or J
 - It is meant to run on an **Orange Pi Zero 3** with a minimal Linux that boots straight into the console.
 
 ```
-game.lua + game/*.png ──► r64n build ──► game.r64 (v4: R64 ASM, without the code) ──► r64n run
+game.lua + game/*.png ──► r64n build ──► game.r64 (v6: R64 ASM, without the code) ──► r64n run
                                   │
                       official Lua 5.3 compiler ──► bytecode ──► R64 ASM (see CPU.md)
 ```
 
 When running, the console converts the R64 ASM to Lua bytecode and **verifies all of it** before running it.
-The web version's v3 cartridges (with the Lua code) run too.
+The web version's v5 cartridges (with the Lua code) run too, and so do all the older ones (v2 to v4).
+
+**Colors:** colors are 32-bit **0xRRGGBBAA** (8 bits per channel plus alpha, `0xFF0000FF` is opaque red,
+`0xFF000080` half-transparent red, `TRANSPARENT` = `0x00000000`). Everything blends with full 0-255 alpha:
+2D, images, sprites, text and 3D. Cartridges from before color v2 (v2, v3 and v4) keep the old **64-color
+palette** (colors 0-63) and draw exactly as before; a source with the line `-- colors: palette` is built that way
+too (v4, or v3 with `--source`).
 
 ## Virtual hardware
 
@@ -20,9 +26,9 @@ The web version's v3 cartridges (with the Lua code) run too.
 |---|---|
 | CPU | **R64 CPU** at **12 MHz** (200,000 cycles per frame): official Lua 5.3 translated to R64 ASM, with the cycle cost of each instruction (see `CPU.md`) |
 | RAM | **16 MB** for the program. It is a real limit: going over gives "not enough memory" |
-| VRAM | **64 MB** for the cartridge images and the meshes of `glMkMesh` and `glModel` (37 bytes per triangle, 61 with UV). Going over gives "out of VRAM" |
-| Cartridge | `.r64`: **R64 ASM** (v4, without the source code) or Lua code (v3, the web's), plus images, title, resolution and CRC32 |
-| GPU | up to **640×480**, 64 colors, **100,000 triangles per frame** with its own budget (the CPU does not pay per triangle). Z-buffered triangles, perspective-correct textures, fog, sprites and text (the console's 3×5 font or custom fonts from a PNG with `font`) |
+| VRAM | **64 MB** for the cartridge images (4 bytes per pixel) and the meshes of `glMkMesh` and `glModel` (40 bytes per triangle, 64 with UV). Palette cartridges: 1 byte per pixel, 37 and 61 bytes per triangle. Going over gives "out of VRAM" |
+| Cartridge | `.r64` of up to **16 MB**: **R64 ASM** (v6, without the source code) or Lua code (v5, the web's), plus RGBA images, models, title, resolution and CRC32. v4/v3 are the same with the 64-color palette |
+| GPU | up to **640×480**, 32-bit color with alpha blending, **100,000 triangles per frame** with its own budget (the CPU does not pay per triangle). Z-buffered triangles, perspective-correct textures, fog, sprites and text (the console's 3×5 font or custom fonts from a PNG with `font`) |
 | Sound | 8 voices: square, triangle, sawtooth, sine and noise |
 | Saves | `savedata` / `loaddata` in `game.sav` |
 
@@ -47,8 +53,9 @@ make headless        # r64n-headless, without a window
 make test            # automated tests
 
 ./r64n run ../examples/05_dungeon.lua         # play straight from the code (F11 fullscreen, Esc quits)
-./r64n build ../examples/02_tunnel.lua        # -> ../examples/02_tunnel.r64 (v4, R64 ASM)
-./r64n build game.lua --source                # v3 cartridge with the code (it can be opened and edited in the web IDE)
+./r64n build ../examples/02_tunnel.lua        # -> ../examples/02_tunnel.r64 (v6, R64 ASM)
+./r64n build game.lua --source                # v5 cartridge with the code (it can be opened and edited in the web IDE)
+                                              # ("-- colors: palette" in the source: v4 and v3)
 ./r64n dump ../examples/02_tunnel.r64         # disassembles the R64 ASM
 ./r64n run ../roms/02_tunnel.r64              # cartridges made by the web version
 ./r64n test ../examples/03_forest.lua --frames 300 --press UP --png shot.png
@@ -65,7 +72,8 @@ make test            # automated tests
 **Renderers:** `r64n run` draws with **OpenGL** (ES 2.0 on Linux and on the board, 2.1 on macOS) if there is a GPU, and in software otherwise. Both give the same image: the software renderer is the reference, and the tests compare the two (`tests/compare.js`, up to 1 % different pixels because of triangle edges).
 - **3D** goes to the GPU: each mesh is uploaded once and a *shader* computes per-face light and fog, back-face culling and textures with crisp pixels, with the same formulas as the software renderer.
 - Small meshes (up to 64 triangles: floors, walls, cubes) are batched and drawn at once; the renderer remembers the OpenGL state already set and only changes what is needed. Small GPUs, like the board's Mali, suffer a lot with each separate draw call.
-- **2D** (text, rectangles, sprites) is still drawn in software into a transparent layer, which is composited over the image in the order the game drew. Only the drawn areas are uploaded to the GPU (in bands of 16 rows): a HUD at the bottom moves a third of the screen, not the whole screen.
+- **Alpha:** textures are uploaded as RGBA, each triangle carries an RGBA color, pixels with alpha 0 are dropped (no color, no depth) and the rest blend with depth writes on, like the software renderer. Games draw translucent things last, back to front. Palette cartridges draw with blending off, exactly as before.
+- **2D** (text, rectangles, sprites) is still drawn in software into a transparent layer (premultiplied alpha), which is composited over the image in the order the game drew. Only the drawn areas are uploaded to the GPU (in bands of 16 rows): a HUD at the bottom moves a third of the screen, not the whole screen.
 - On an M1 Mac, 80,000 triangles take 0.36 ms per frame with OpenGL versus 4.1 ms in software. The dungeon with 500 zombies takes 0.48 ms per frame (0.90 before batching).
 - **Without the board:** `native/docker/Dockerfile` builds a Debian ARM64 (like the Orange Pi) with SDL2 and Mesa. It builds the console and runs all the tests, including the OpenGL ES renderer ones with llvmpipe (Mesa's software GPU):
   ```bash
@@ -108,6 +116,7 @@ The spec rule is that the reference board runs **any valid cartridge** at 60 fps
 | `gpu_meshes` | The 100,000 triangles in meshes of 2,000 |
 | `worst_case` | Everything together: 96,000 triangles, the CPU full and a text HUD |
 | `gpu_fill`, `draw2d_fill` | Planes and rectangles that cover the whole screen, thousands of times per frame |
+| `draw2d_alpha`, `gpu_alpha` | Like `draw2d` and `gpu_fill`, but translucent: every pixel is blended (RGBA cartridges; the others use `-- colors: palette`) |
 
 Results on an M1 Mac (p95, ms per frame):
 
@@ -120,10 +129,13 @@ Results on an M1 Mac (p95, ms per frame):
 | `worst_case` | 5.3 | 11.8 |
 | `gpu_fill` | 14.9 (TIGHT) | 324 (TOO SLOW) |
 | `draw2d_fill` | 148 (TOO SLOW) | 204 (TOO SLOW) |
+| `draw2d_alpha` | 6.0 | 1.0 |
+| `gpu_alpha` | 24 (TOO SLOW) | 421 (TOO SLOW) |
 
 **Finding:** the spec does not limit fill. `rectf` costs 10 cycles whatever its size, and a 3D plane
 costs few cycles and 2 triangles even if it covers the whole screen. A valid cartridge can paint the screen thousands
 of times per frame, and that does not fit even on an M1. The cost needs to depend on the pixels painted.
+Translucent fill is about twice as expensive as opaque fill on the GPU (`gpu_alpha` against `gpu_fill`).
 
 ## CPU use of the examples (of 200,000 cycles per frame)
 
@@ -148,10 +160,10 @@ On a Mac, emulating and drawing a frame of the dungeon takes about 0.3 ms with O
 |---|---|
 | `lua/` | official Lua 5.3.6 (MIT license, see `lua/LICENCIA.txt`). Only change: in `lvm.c` (`vmfetch`) the console's cycle counting is done without going through the hook on every instruction (`r64_run_hook`, see `CPU.md`); the language is the same |
 | `src/console.c` | the console: Lua with a memory limit, cycles of each instruction, safe environment, protected BIOS functions, saves and synthesizer |
-| `src/gpu.c` | rasterizer: 2D, sprites, triangles, textures and fog (the reference renderer) |
+| `src/gpu.c` | rasterizer: 2D, sprites, triangles, textures, fog and alpha blending (the reference renderer) |
 | `bench/` | synthetic cartridges for `r64n bench` |
 | `src/glr.c` | OpenGL ES 2.0 renderer: 3D with the real GPU, with the same results as `gpu.c` |
-| `src/cart.c` | `.r64` cartridges (the web's v3 and v4 with R64 ASM) and building from `.lua` + PNG + `.glb` |
+| `src/cart.c` | `.r64` cartridges (v2 to v6: Lua code or R64 ASM, palette or RGBA images) and building from `.lua` + PNG + `.glb` |
 | `src/model.c` | `.glb` models (with its own JSON reader): mesh, texture atlas and animation, same as `src/model.js`; and the `glModel` meshes |
 | `src/jpeg.c` | own baseline JPEG reader, for the model textures |
 | `src/r64asm.c` | R64 CPU: Lua to R64 ASM translator, verifier, loader and disassembler |
@@ -162,7 +174,7 @@ On a Mac, emulating and drawing a frame of the dungeon takes about 0.3 ms with O
 The core (Lua, GPU, cartridges and console) **does not depend on the operating system**: for another platform it is enough to rewrite `main.c`.
 
 ## Differences with the web version
-- **v4 cartridges (R64 ASM):** the web runs them too, with its own interpreter (`src/r64vm.js`). Since they do not carry the code, the IDE plays them but cannot edit them; for that, build with `--source`.
+- **v6 and v4 cartridges (R64 ASM):** the web runs them too, with its own interpreter (`src/r64vm.js`). Since they do not carry the code, the IDE plays them but cannot edit them; for that, build with `--source`.
 - **Cycles on the web:** the web charges the cycles of each instruction and of `SYS`, but does not hold the game back when it goes over the frame (it only stops an infinite loop).
 - **Real Lua:** the native version uses official Lua 5.3, so it distinguishes integers from floats: `10 / 2` shows `5.0` and `2^10` shows `1024.0`, as in PC Lua. The web shows them as `5` and `1024`. To show numbers on screen, use `math.floor` or `string.format`.
 - **Messages:** Lua's error messages are shown as Lua writes them; a few get a hint about the likely cause (`not enough memory`, `stack overflow`).

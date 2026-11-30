@@ -1,4 +1,5 @@
 -- title: Bench: CPU tables
+-- colors: palette
 -- For r64n bench: the CPU at its limit creating tables and reading fields. It generates a lot of garbage, so
 -- it also measures Lua's garbage collector.
 local pool = {}

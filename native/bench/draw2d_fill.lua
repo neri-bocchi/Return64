@@ -1,4 +1,5 @@
 -- title: Bench: 2D fill
+-- colors: palette
 -- For r64n bench: rectangles that cover the whole screen. Each rectf costs 10 cycles regardless of its
 -- size: measures whether the spec puts a limit on 2D fill.
 function draw()

@@ -124,7 +124,11 @@
         tri: (a, b, c, d, e, f, col) => { g.tri2d(a, b, c, d, e, f, col); },
         text: (s, x, y, c, k) => g.text(Lua.tostring(s), x, y, c, k),
         font: (im, cw, ch, first, gap, mono) => { g.setFont(im, cw, ch, first, gap, Lua.truthy(mono)); },
-        rgb: (r, gg, b) => ((Math.max(0, Math.min(3, num(r, 0) | 0)) << 4) | (Math.max(0, Math.min(3, num(gg, 0) | 0)) << 2) | Math.max(0, Math.min(3, num(b, 0) | 0))),
+        rgb: (r, gg, b, a) => {
+          if (!g.rgba) return ((Math.max(0, Math.min(3, num(r, 0) | 0)) << 4) | (Math.max(0, Math.min(3, num(gg, 0) | 0)) << 2) | Math.max(0, Math.min(3, num(b, 0) | 0)));
+          const ch = (v, d) => Math.max(0, Math.min(255, Math.floor(num(v, d))));
+          return ch(r, 0) * 16777216 + ch(gg, 0) * 65536 + ch(b, 0) * 256 + ch(a, 255);
+        },
         sprdef: (id, w, data, pal) => { g.sprdef(id, w, data, pal instanceof Lua.LuaTable ? pal.a : null); },
         spr: (id, x, y, s, f) => { g.spr(id, x, y, s, truthy(f)); },
         // PNG images of the cartridge
@@ -157,7 +161,7 @@
         glTri: (a, b, c, d, e, f, gg, h, i, col) => { g.tri3(num(a, 0), num(b, 0), num(c, 0), num(d, 0), num(e, 0), num(f, 0), num(gg, 0), num(h, 0), num(i, 0), col, null); },
         glTriT: (...a) => {
           const n = i => num(a[i], 0);
-          g.tri3(n(0), n(1), n(2), n(5), n(6), n(7), n(10), n(11), n(12), 63, [n(3), n(4), n(8), n(9), n(13), n(14)]);
+          g.tri3(n(0), n(1), n(2), n(5), n(6), n(7), n(10), n(11), n(12), undefined, [n(3), n(4), n(8), n(9), n(13), n(14)]);
         },
         glTexture: (ref, n) => { g.setTexture(ref, n); },
         glTexRepeat: (u, v) => { g.setTexRepeat(u, v); },
@@ -211,6 +215,9 @@
         if (this.canvas) this.attachCanvas(this.canvas);
         if (this.onResize) this.onResize(w, h);
       }
+      // color mode of the cartridge: 'rgba' (versions 5-6) or 'palette' (2-4)
+      const rgba = rom.colors === 'rgba';
+      this.gpu.setMode(rgba);
       this.gpu.setImages(rom.images || []);
       this.gpu.models = rom.models || [];
       this.gpu.reset();
@@ -245,7 +252,8 @@
       // Backward compatibility: Spanish global names from v0.2 (do not use in new code).
       // Old name -> the very same console function (see R64.API_ALIASES).
       for (const [old, name] of Object.entries(R64.API_ALIASES || {})) G.set(old, G.get(name));
-      for (const k of Object.keys(R64.CONSTANTS)) G.set(k, R64.CONSTANTS[k]);
+      const K = R64.constantsFor(rgba ? 'rgba' : 'palette');
+      for (const k of Object.keys(K)) G.set(k, K[k]);
       G.set('SW', w);
       G.set('SH', h);
       this.fnInit = this.fnUpdate = this.fnDraw = undefined;
@@ -309,9 +317,9 @@
         if ((cur + ' ' + w).length > maxChars && cur) { lines.push(cur); cur = w; } else cur = cur ? cur + ' ' + w : w;
       }
       lines.push(cur);
-      g.rectf(0, 0, g.w, (lines.length + 1) * lh + 6 * k, 32);
-      g.text('ERROR', 4 * k, 3 * k, 63, k);
-      lines.forEach((ln, i) => g.text(ln, 4 * k, 3 * k + (i + 1) * lh, 63, k));
+      g.rectf(0, 0, g.w, (lines.length + 1) * lh + 6 * k, g.pcol(32));
+      g.text('ERROR', 4 * k, 3 * k, g.pcol(63), k);
+      lines.forEach((ln, i) => g.text(ln, 4 * k, 3 * k + (i + 1) * lh, g.pcol(63), k));
     }
 
     // One logic tick (update) at a fixed rate
@@ -347,11 +355,11 @@
       g.fontSel = null;
       const k = g.defaultScale(), bw = 40 * k, lh = 7 * k, pad = 2 * k;
       const x0 = g.w - bw - 34 * k - pad;
-      g.rectf(x0 - pad, 0, g.w - x0 + pad, 2 * lh + 2 * pad, 0);
+      g.rectf(x0 - pad, 0, g.w - x0 + pad, 2 * lh + 2 * pad, g.pcol(0));
       [['CPU', this.lastCpu], ['GPU', this.lastGpu]].forEach(([name, v], i) => {
-        const y = pad + i * lh, col = v > 1 ? 48 : v > 0.8 ? 60 : 12, f = Math.min(1, v);
-        g.text(name, x0, y, 63, k);
-        g.rectf(x0 + 13 * k, y, bw, 5 * k, 21);
+        const y = pad + i * lh, col = g.pcol(v > 1 ? 48 : v > 0.8 ? 60 : 12), f = Math.min(1, v);
+        g.text(name, x0, y, g.pcol(63), k);
+        g.rectf(x0 + 13 * k, y, bw, 5 * k, g.pcol(21));
         if (f > 0) g.rectf(x0 + 13 * k, y, Math.max(1, bw * f), 5 * k, col);
         g.text(String(Math.round(v * 100)).padStart(3) + '%', x0 + 17 * k + bw, y, col, k);
       });

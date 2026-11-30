@@ -507,7 +507,10 @@ int glb_convert(const uint8_t *data, size_t len, const char *name, Model *out, I
       if (has_palette) for (int i = 0; i < 64; i++) for (int y = 0; y < q; y++) for (int x = 0; x < q; x++) px[(size_t)(poy + (i >> 3) * q + y) * W + pox + (i & 7) * q + x] = (uint8_t)i;
       memset(tex, 0, sizeof *tex);
       snprintf(tex->name, sizeof tex->name, "%s", name);
-      tex->w = W; tex->h = H; tex->px = px;
+      /* the atlas is built with palette indices (same as src/model.js) and kept in memory as pixels */
+      tex->w = W; tex->h = H; tex->px = malloc(sizeof(uint32_t) * (size_t)W * H);
+      for (size_t k = 0; k < (size_t)W * H; k++) tex->px[k] = pal_px(px[k]);
+      free(px);
       *has_texture = 1;
       snprintf(out->image, sizeof out->image, "%s", name);
       out->uv = malloc(sizeof(uint16_t) * 6 * (size_t)nt);

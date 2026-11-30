@@ -1,4 +1,5 @@
 -- title: Bench: 2D
+-- colors: palette
 -- For r64n bench: the screen full of 2D (text, rectangles, circles and lines), which is drawn
 -- in software and uploaded to the GPU every frame.
 function draw()

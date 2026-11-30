@@ -1,4 +1,5 @@
 -- title: Bench: CPU arithmetic
+-- colors: palette
 -- For r64n bench: the CPU at its limit with math (additions, products, integer divisions, modulo).
 -- BENCH (set by r64n bench) is the number of iterations per frame.
 local s, a, b = 0, 1.5, 0.25

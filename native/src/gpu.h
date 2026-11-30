@@ -8,20 +8,27 @@ enum { PRIM_CUBE, PRIM_PLANE, PRIM_PYRAMID, PRIM_SPHERE, PRIM_CYL, PRIM_COUNT };
 #define GPU_BAND 16
 #define GPU_BANDS 32
 
-typedef struct { int w, h, cw, ch; const uint8_t *px; } GpuImage;
+/* px: pixels (see r64n.h), 0 = transparent. idx: the same image as palette indices (TRANSPARENT = 255) when every
+ * pixel is an opaque palette color or transparent (palette cartridges, .glb atlases...), else NULL: textured
+ * triangles and billboards of those images take the fast path (light and fog of 64 colors per triangle) */
+typedef struct { int w, h, cw, ch; const uint32_t *px; const uint8_t *idx; } GpuImage;
 typedef struct { float *t, *uv; int n; } Mesh;     /* n triangles: t 9 floats and uv 6 floats per triangle */
 
 struct Gpu;
-/* Hardware renderer (OpenGL ES, see glr.c). If attached, 3D goes to the real GPU and 2D is still drawn
- * in software into fb, which becomes a transparent layer composited in order. */
+/* Colors: every color the GPU receives is a pixel (R | G << 8 | B << 16 | A << 24, see r64n.h); the console
+ * converts the cartridge's colors (palette indices or 0xRRGGBBAA). Alpha 0 draws nothing, 255 replaces and
+ * anything else blends: t = s*a + d*(255 - a) + 128, out = (t + (t >> 8)) >> 8 per channel.
+ *
+ * Hardware renderer (OpenGL ES, see glr.c). If attached, 3D goes to the real GPU and 2D is still drawn
+ * in software into fb, which becomes a transparent layer (premultiplied alpha) composited in order. */
 typedef struct GpuHw {
-  void (*cls)(struct Gpu *g, int c);
+  void (*cls)(struct Gpu *g, uint32_t c);
   void (*flush2d)(struct Gpu *g);                 /* composites the 2D layer over the image and clears it */
-  void (*tris)(struct Gpu *g, const float *t, const float *uv, int n, int c, const uint8_t *colors);
-  void (*line3)(struct Gpu *g, const float *a, const float *b, int c);          /* in model coordinates */
+  void (*tris)(struct Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors);
+  void (*line3)(struct Gpu *g, const float *a, const float *b, uint32_t c);     /* in model coordinates */
   /* rectangle in pixels already computed by the console, at depth vz, with fog ft */
   void (*billboard)(struct Gpu *g, const GpuImage *im, int rx, int ry, int rw, int rh, int x0, int y0, int x1, int y1, float vz, float ft);
-  int (*pget)(struct Gpu *g, int x, int y);       /* color of the composited pixel (0..63) */
+  uint32_t (*pget)(struct Gpu *g, int x, int y);  /* the composited pixel (alpha 255) */
   void (*forget)(struct Gpu *g, const void *px);  /* an image (sprite) changed: discard its copy on the GPU */
 } GpuHw;
 
@@ -29,8 +36,8 @@ typedef struct Gpu {
   int w, h;
   uint32_t *fb;
   float *zb;
-  uint32_t pal32[64];
-  uint8_t pal[64 * 3];
+  uint32_t pal32[64];             /* the 64-color palette as pixels */
+  int rgba;                        /* the cartridge uses RGBA colors (the GPU only uses it to skip blending setup) */
   float m[12], mstack[32][12]; int msp;
   float ambient; int lighting, culling;
   float lx, ly, lz;
@@ -39,7 +46,11 @@ typedef struct Gpu {
   float ex, ey, ez, rx, ry, rz, ux, uy, uz, fx, fy, fz;
   GpuImage images[MAX_IMAGES]; int nimages;
   int tex_on; const GpuImage *tex; int trx, try_, trw, trh, tpow2; float tru, trv;
-  uint32_t textable[64];
+  uint32_t textable[64];           /* light and fog of the 64 palette colors (textures with idx) */
+  uint8_t *img_idx[MAX_IMAGES];    /* the idx of the cartridge images (owned) */
+  /* lighting and fog of other texels: a small cache for the current light and fog (key = texel, 0 = empty) */
+  uint32_t lit_key[64], lit_val[64], lit_fog;
+  float lit_k, lit_ft;
   Mesh prims[PRIM_COUNT];
   long tris;   /* statistic: triangles drawn in the frame */
   long sent;   /* triangles sent to the GPU (counted by the console per frame, cls does not reset them) */
@@ -61,17 +72,19 @@ static inline int gpu_band(int y) { int b = y / GPU_BAND; return b < GPU_BANDS ?
 void gpu_free(Gpu *g);
 void gpu_reset(Gpu *g);
 void gpu_set_images(Gpu *g, const Image *imgs, int n);
+/* palette indices of an image if all its pixels are opaque palette colors or transparent (malloc), else NULL */
+uint8_t *gpu_palette_index(const uint32_t *px, size_t n);
 int gpu_default_scale(const Gpu *g);
 
-void gpu_cls(Gpu *g, int c);
-void gpu_pset(Gpu *g, float x, float y, int c);
-int gpu_pget(Gpu *g, float x, float y);
-void gpu_line(Gpu *g, float x0, float y0, float x1, float y1, int c);
-void gpu_rect(Gpu *g, float x, float y, float w, float h, int c, int fill);
-void gpu_circ(Gpu *g, float cx, float cy, float r, int c, int fill);
-void gpu_tri2d(Gpu *g, float x0, float y0, float x1, float y1, float x2, float y2, int c);
-/* UTF-8 text. c < 0: with a custom font it uses the image colors (with the console's, white) */
-int gpu_text(Gpu *g, const char *s, float x, float y, int c, int scale);
+void gpu_cls(Gpu *g, uint32_t c);          /* only the RGB of c: the screen is always opaque */
+void gpu_pset(Gpu *g, float x, float y, uint32_t c);
+uint32_t gpu_pget(Gpu *g, float x, float y);   /* screen pixel (alpha 255), 0 outside the screen */
+void gpu_line(Gpu *g, float x0, float y0, float x1, float y1, uint32_t c);
+void gpu_rect(Gpu *g, float x, float y, float w, float h, uint32_t c, int fill);
+void gpu_circ(Gpu *g, float cx, float cy, float r, uint32_t c, int fill);
+void gpu_tri2d(Gpu *g, float x0, float y0, float x1, float y1, float x2, float y2, uint32_t c);
+/* UTF-8 text in color c. tint = 0 (no color given): a custom font uses the image colors (the console's, c) */
+int gpu_text(Gpu *g, const char *s, float x, float y, uint32_t c, int tint, int scale);
 /* selects a custom font: an image with a grid of cw x ch letters in order starting at character 'first' */
 int gpu_font(Gpu *g, int id, int cw, int ch, int first, int gap, int mono, char *err);
 
@@ -87,18 +100,18 @@ void gpu_texrepeat(Gpu *g, float u, float v);
 void gpu_cam(Gpu *g, float ex, float ey, float ez, float tx, float ty, float tz);
 void gpu_fov(Gpu *g, float deg);
 void gpu_light(Gpu *g, float x, float y, float z);
-void gpu_fog(Gpu *g, float n, float f, int c);
+void gpu_fog(Gpu *g, float n, float f, int on, uint32_t c);   /* only the RGB of c */
 void gpu_ident(Gpu *g);
 int gpu_mpush(Gpu *g);
 void gpu_mpop(Gpu *g);
 void gpu_move(Gpu *g, float x, float y, float z);
 void gpu_turn(Gpu *g, float ax, float ay, float az);
 void gpu_size(Gpu *g, float sx, float sy, float sz);
-void gpu_prim(Gpu *g, int kind, int c);
-void gpu_tri3(Gpu *g, const float *v, int c, const float *uv);
-void gpu_line3(Gpu *g, float x0, float y0, float z0, float x1, float y1, float z1, int c);
+void gpu_prim(Gpu *g, int kind, uint32_t c);
+void gpu_tri3(Gpu *g, const float *v, uint32_t c, const float *uv);
+void gpu_line3(Gpu *g, float x0, float y0, float z0, float x1, float y1, float z1, uint32_t c);
 /* mesh: t with 9 floats per triangle, optional uv (6 per triangle), colors per triangle or a single one */
-void gpu_draw(Gpu *g, const float *t, const float *uv, int n, int c, const uint8_t *colors);
+void gpu_draw(Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors);
 /* direct drawing of an image region (sprites) and billboards */
 void gpu_draw_region(Gpu *g, const GpuImage *im, int sx, int sy, int sw, int sh, float x, float y, float dw, float dh, int flip);
 void gpu_billboard(Gpu *g, const GpuImage *im, int rx, int ry, int rw, int rh, float x, float y, float z, float size);

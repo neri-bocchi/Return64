@@ -13,14 +13,14 @@ It is designed to run on low-end devices, such as an Android phone with 2 GB of 
 | Component | Specification |
 |---|---|
 | Screen | 640×480 (4:3) by default and at most; each game can ask for a smaller one with `-- res: 320x240` |
-| Colors | 64 (RGB with 4 levels per channel); shaded 3D uses full color |
+| Colors | 32-bit `0xRRGGBBAA` (8 bits per channel) with alpha 0-255 and blending, like Vircon32. Cartridges from before keep their 64-color palette |
 | GPU | Software rasterizer: z-buffer, flat shading, perspective-correct textures, fog, near-plane clipping, billboards |
 | 3D primitives | `glCube`, `glPlane`, `glPyramid`, `glSphere`, `glCyl`, `glTri`, `glLine`, `glSpr`, custom meshes (`glMkMesh`) and `.glb` models (`glModel`) |
 | CPU | Lua 5.3 compiled to JavaScript when the ROM is loaded. The compiler estimates the R64 CPU cycles of each block, so `cpuuse()`, the F3 bars and the warnings give almost the same as the native version. An infinite loop does not hang the device |
 | Logic | Fixed 60 Hz (or 30 with `-- fps: 30`) |
 | Sound | 8 voices: square, triangle, sawtooth, sine and noise |
 | Controls | D-pad, A, B, X, Y and START, from keyboard, touch screen or gamepad |
-| Images | Imported PNGs (up to 64 per cartridge, 1024×1024 each), converted to the palette and stored in the ROM |
+| Images | Imported PNGs (up to 64 per cartridge, 1024×1024 each), stored in the ROM with their colors and alpha |
 | 3D models | Imported `.glb` files (up to 64 per cartridge, 20,000 triangles each), with their texture and animation |
 | Saving | Persistent per-game `savedata` / `loaddata` (numbers, strings, tables) |
 
@@ -46,7 +46,7 @@ npm test                  # tests for the language, the ROMs, the GPU and the ex
 
 ### PNG images
 
-- **In the IDE:** open the **Images** tab and use **＋ Add PNG**. Each image is converted to the 64-color palette; pixels with alpha below 128 become transparent.
+- **In the IDE:** open the **Images** tab and use **＋ Add PNG**. Each image keeps its colors and its alpha (semi-transparent pixels blend with what is behind them).
 - **On the command line:** `r64 build game.lua` includes the PNGs in the `game/` folder, which has the same name as the `.lua`. You can also point to another folder with `--img folder`.
 - **Format:** the file `hero.png` is available as `image("hero")`, and the images travel inside the ROM.
 
@@ -75,7 +75,7 @@ glMkMesh(tris, uvs)          -- meshes with UVs: 6 numbers (u1,v1,u2,v2,u3,v3) p
 
 How it works:
 - **Perspective:** corrected every 16 pixels, as in Quake, with linear interpolation in between.
-- **Light and fog:** applied with a 64-color table per triangle, so a lit texture costs almost the same as an unlit one.
+- **Light and fog:** computed once per texture color and triangle, so a lit texture costs almost the same as an unlit one.
 - **Size:** textures of 8, 16, 32 or 64 pixels per side are advisable, because they repeat faster.
 - **Cost:** in the dungeon, switching to textures raised the time from ~0.75 ms to ~1.1 ms per frame on a PC.
 
@@ -96,10 +96,10 @@ end
 
 - **How they get in:** same as PNGs. `r64 build game.lua` (and `r64n build`) includes the `.glb` files in the `game/` folder; in the IDE they are added with **＋ Add PNG or GLB**. The file `car.glb` becomes `glModel("car")`.
 - **What is taken:** all the meshes of the scene with their transforms, the color of each material, its color texture (PNG or baseline JPEG) and the first *morph target* animation, baked into 16 frames. Skeletons (*skins*) are not supported yet.
-- **Textures:** those of all the materials go into a single image of up to 256×256 (an atlas) named after the model, converted to the 64-color palette. Bigger ones are shrunk; a 4096×4096 JPEG is read in a tenth of a second.
+- **Textures:** those of all the materials go into a single image of up to 256×256 (an atlas) named after the model, with its colors reduced to the old 64-color palette (models look the same in the JS and native versions, byte for byte). Bigger ones are shrunk; a 4096×4096 JPEG is read in a tenth of a second.
 - **`glModel` options:** the model rests on `y = 0` and is centered on x/z. `height` scales it to that height in meters (or `scale` multiplies it) and `rotate` turns it in degrees around the y axis.
 - **Orientation:** glTF is right-handed and the console is left-handed. The conversion flips x, so the front of the model (+Z in glTF) faces forward (+z) and is not mirrored.
-- **Cost:** like `glMkMesh`, 20 cycles plus 2 per vertex of each frame, and the same VRAM (61 bytes per textured triangle).
+- **Cost:** like `glMkMesh`, 20 cycles plus 2 per vertex of each frame, and the same VRAM (64 bytes per textured triangle).
 - `tools/glb2r64.js` still works for embedding a model inside Lua code as text.
 
 ### Quake-style worlds (`.map` files)
@@ -200,14 +200,14 @@ The console adds global functions for graphics, input, sound and saving.
 - 3D system: Y up, X to the right and Z into the screen. A face is visible if its vertices go
   clockwise as seen from the camera. Turn it off with `glCull(false)`.
 
-The full reference of the console functions, the constants and the palette is in
+The full reference of the console functions, the constants and the colors is in
 [`LANGUAGE.md`](LANGUAGE.md), in the IDE's **Reference** tab and in [`src/api.js`](src/api.js).
 
 ## Architecture
 
 | File | Role |
 |---|---|
-| `src/api.js` | Console API, constants, palette and errors (shared) |
+| `src/api.js` | Console API, color constants and errors (shared) |
 | `src/parser.js` | Lua 5.3 lexer and parser → AST |
 | `src/compiler.js` | AST → JavaScript: renames locals, sends globals to `_G`, inserts the CPU counter and the current line |
 | `src/runtime.js` | Lua tables, metatables, multiple values, patterns and standard library |
@@ -227,16 +227,16 @@ Generated code cannot touch the browser. Local names are renamed (`x` → `x$12`
 globals live in the `_G` table, and the ROM stores the **Lua program, never JavaScript**. That is why loading
 someone else's ROM is safe.
 
-### `.r64` format (version 3)
+### `.r64` format (version 5)
 The file contains, in order:
 - `"R64"\x1A`, version, fps, width and height
 - title and author
-- Lua program (UTF-8)
-- images: name, size and RLE-compressed palette indices
+- Lua program (UTF-8). The native console's version 6 carries R64 ASM instead, without the source code
+- images: name, size and RLE-compressed RGBA pixels (runs of a count and 4 bytes R, G, B, A)
 - 3D models, only if there are any: name, texture, frames, 16-bit positions inside their box, indices, colors and UVs (details in `src/model.js`). Older consoles ignore them
 - CRC32
 
-Version 2 ROMs are still read. Version 1 ROMs (R64Script) are rejected with a clear message.
+Versions 2, 3 and 4 (64-color palette, images stored as RLE palette indices) are still read and look exactly as before. Version 1 ROMs (R64Script) are rejected with a clear message.
 
 ## Ideas for the future
 - Coroutines (they would allow writing scenes and animations in sequence).

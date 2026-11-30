@@ -7,9 +7,30 @@
 #include "gpu.h"
 
 #define NEAR 0.05f
+/* the rasterizers stay separate functions: inlined into their callers (with -flto) they were ~15% slower */
+#define NOINLINE __attribute__((noinline))
 
 static inline uint32_t pack(int r, int g, int b) { return 0xff000000u | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r; }
-static inline uint32_t col(const Gpu *g, int c) { return g->pal32[c & 63]; }
+
+/* ================= alpha blending =================
+ * s over d. Per channel t = s*a + d*(255 - a) + 128, out = (t + (t >> 8)) >> 8 (exact rounding of /255; the
+ * web version uses the same formula). The alpha channel gets a + d_a*(255 - a)/255 with the same rounding
+ * (s's alpha lane is computed as 255*a): it stays 255 on the opaque screen and gives premultiplied alpha
+ * on the 2D layer of the hardware renderer. Two channels at a time (R and B, G and A): each lane fits in 16 bits. */
+static inline uint32_t blend(uint32_t s, uint32_t d) {
+  uint32_t a = s >> 24, ia = 255 - a;
+  s |= 0xff000000u;
+  uint32_t rb = (s & 0x00ff00ffu) * a + (d & 0x00ff00ffu) * ia + 0x00800080u;
+  uint32_t ga = ((s >> 8) & 0x00ff00ffu) * a + ((d >> 8) & 0x00ff00ffu) * ia + 0x00800080u;
+  rb = ((rb + ((rb >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
+  ga = (ga + ((ga >> 8) & 0x00ff00ffu)) & 0xff00ff00u;
+  return rb | ga;
+}
+/* writes a pixel: alpha 255 replaces, 0 leaves it, anything else blends */
+static inline void put(uint32_t *p, uint32_t c) {
+  uint32_t a = c >> 24;
+  if (a == 255) *p = c; else if (a) *p = blend(c, *p);
+}
 
 /* ================= 3x5 font ================= */
 static int32_t FONT[128];
@@ -159,11 +180,7 @@ void gpu_init(Gpu *g, int w, int h) {
   g->w = w; g->h = h;
   g->fb = calloc((size_t)w * h, 4);
   g->zb = calloc((size_t)w * h, sizeof(float));
-  for (int i = 0; i < 64; i++) {
-    int r, gg, b; pal_rgb(i, &r, &gg, &b);
-    g->pal[i * 3] = (uint8_t)r; g->pal[i * 3 + 1] = (uint8_t)gg; g->pal[i * 3 + 2] = (uint8_t)b;
-    g->pal32[i] = pack(r, gg, b);
-  }
+  for (int i = 0; i < 64; i++) g->pal32[i] = pal_px(i);
   make_prims(g);
   for (int b = 0; b < GPU_BANDS; b++) { g->band_x0[b] = w; g->band_x1[b] = -1; }
   gpu_reset(g);
@@ -171,6 +188,7 @@ void gpu_init(Gpu *g, int w, int h) {
 void gpu_free(Gpu *g) {
   free(g->fb); free(g->zb);
   for (int i = 0; i < PRIM_COUNT; i++) { free(g->prims[i].t); free(g->prims[i].uv); }
+  for (int i = 0; i < MAX_IMAGES; i++) free(g->img_idx[i]);
 }
 void gpu_reset(Gpu *g) {
   gpu_ident(g);
@@ -182,9 +200,24 @@ void gpu_reset(Gpu *g) {
   g->tex_on = 0;
   for (int i = 0; i < g->nimages; i++) { g->images[i].cw = g->images[i].w; g->images[i].ch = g->images[i].h; }
 }
+uint8_t *gpu_palette_index(const uint32_t *px, size_t n) {
+  uint8_t *idx = malloc(n ? n : 1);
+  for (size_t i = 0; i < n; i++) {
+    uint32_t v = px[i];
+    if (!v) { idx[i] = TRANSPARENT; continue; }
+    int p = px_pal(v);
+    if ((v >> 24) != 255 || pal_px(p) != v) { free(idx); return NULL; }
+    idx[i] = (uint8_t)p;
+  }
+  return idx;
+}
 void gpu_set_images(Gpu *g, const Image *imgs, int n) {
   g->nimages = n;
-  for (int i = 0; i < n; i++) { g->images[i].w = g->images[i].cw = imgs[i].w; g->images[i].h = g->images[i].ch = imgs[i].h; g->images[i].px = imgs[i].px; }
+  for (int i = 0; i < n; i++) {
+    g->images[i].w = g->images[i].cw = imgs[i].w; g->images[i].h = g->images[i].ch = imgs[i].h; g->images[i].px = imgs[i].px;
+    free(g->img_idx[i]);
+    g->images[i].idx = g->img_idx[i] = gpu_palette_index(imgs[i].px, (size_t)imgs[i].w * imgs[i].h);
+  }
 }
 int gpu_default_scale(const Gpu *g) { int k = (int)lroundf(g->h / 300.0f); return k < 1 ? 1 : k; }
 
@@ -217,40 +250,40 @@ void gpu_clear_dirty(Gpu *g) {
   }
   g->dirty2d = 0;
 }
-void gpu_cls(Gpu *g, int c) {
+void gpu_cls(Gpu *g, uint32_t c) {
   g->tris = 0;
+  c |= 0xff000000u;
   if (g->hw) {
     g->hw->cls(g, c);
     gpu_clear_dirty(g);
     return;
   }
-  uint32_t v = col(g, c); size_t n = (size_t)g->w * g->h;
+  uint32_t v = c; size_t n = (size_t)g->w * g->h;
   for (size_t i = 0; i < n; i++) g->fb[i] = v;
   memset(g->zb, 0, n * sizeof(float));
   g->tris = 0;
 }
-void gpu_pset(Gpu *g, float x, float y, int c) {
+void gpu_pset(Gpu *g, float x, float y, uint32_t c) {
   dirty(g, x, y, x, y);
   int ix = (int)floorf(x), iy = (int)floorf(y);
-  if (ix >= 0 && iy >= 0 && ix < g->w && iy < g->h) g->fb[iy * g->w + ix] = col(g, c);
+  if (ix >= 0 && iy >= 0 && ix < g->w && iy < g->h) put(&g->fb[iy * g->w + ix], c);
 }
-int gpu_pget(Gpu *g, float x, float y) {
+uint32_t gpu_pget(Gpu *g, float x, float y) {
   int ix = (int)floorf(x), iy = (int)floorf(y);
   if (ix < 0 || iy < 0 || ix >= g->w || iy >= g->h) return 0;
-  if (g->hw) { if (g->dirty2d) g->hw->flush2d(g); return g->hw->pget(g, ix, iy); }
-  uint32_t v = g->fb[iy * g->w + ix];
-  int r = v & 255, gg = (v >> 8) & 255, b = (v >> 16) & 255;
-  return ((r + 42) / 85 << 4) | ((gg + 42) / 85 << 2) | ((b + 42) / 85);
+  if (g->hw) { if (g->dirty2d) g->hw->flush2d(g); return g->hw->pget(g, ix, iy) | 0xff000000u; }
+  return g->fb[iy * g->w + ix] | 0xff000000u;
 }
 static void hspan(Gpu *g, int x0, int x1, int y, uint32_t c) {
   if (y < 0 || y >= g->h) return;
   if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
   if (x0 < 0) x0 = 0;
   if (x1 >= g->w) x1 = g->w - 1;
-  uint32_t *p = g->fb + y * g->w;
-  for (int x = x0; x <= x1; x++) p[x] = c;
+  uint32_t *p = g->fb + y * g->w, a = c >> 24;
+  if (a == 255) for (int x = x0; x <= x1; x++) p[x] = c;
+  else if (a) for (int x = x0; x <= x1; x++) p[x] = blend(c, p[x]);
 }
-void gpu_line(Gpu *g, float x0, float y0, float x1, float y1, int c) {
+void gpu_line(Gpu *g, float x0, float y0, float x1, float y1, uint32_t c) {
   dirty(g, x0, y0, x1, y1);
   float W = g->w - 0.001f, H = g->h - 0.001f, t0 = 0, t1 = 1, dx = x1 - x0, dy = y1 - y0;
   float P[4] = {-dx, dx, -dy, dy}, Q[4] = {x0, W - x0, y0, H - y0};
@@ -260,36 +293,73 @@ void gpu_line(Gpu *g, float x0, float y0, float x1, float y1, int c) {
     if (P[i] < 0) { if (r > t1) return; if (r > t0) t0 = r; } else { if (r < t0) return; if (r < t1) t1 = r; }
   }
   int ax = (int)floorf(x0 + dx * t0), ay = (int)floorf(y0 + dy * t0), bx = (int)floorf(x0 + dx * t1), by = (int)floorf(y0 + dy * t1);
-  uint32_t cc = col(g, c);
+  uint32_t cc = c;
   int sx = ax < bx ? 1 : -1, sy = ay < by ? 1 : -1, ddx = abs(bx - ax), ddy = -abs(by - ay), err = ddx + ddy;
   for (int guard = 0; guard < 4096; guard++) {
-    if (ax >= 0 && ay >= 0 && ax < g->w && ay < g->h) g->fb[ay * g->w + ax] = cc;
+    if (ax >= 0 && ay >= 0 && ax < g->w && ay < g->h) put(&g->fb[ay * g->w + ax], cc);
     if (ax == bx && ay == by) break;
     int e2 = 2 * err;
     if (e2 >= ddy) { err += ddy; ax += sx; }
     if (e2 <= ddx) { err += ddx; ay += sy; }
   }
 }
-void gpu_rect(Gpu *g, float fx, float fy, float fw, float fh, int c, int fill) {
+/* Translucent shapes blend each of their pixels once: where the opaque algorithm draws a pixel twice (the
+ * spans of a filled circle, the points where the octants of a circle meet, a rectangle 1 pixel wide or high)
+ * the copy is skipped. Opaque shapes are drawn exactly as before. */
+void gpu_rect(Gpu *g, float fx, float fy, float fw, float fh, uint32_t c, int fill) {
   dirty(g, fx, fy, fx + fw, fy + fh);
   int x = (int)floorf(fx), y = (int)floorf(fy), w = (int)floorf(fw), h = (int)floorf(fh);
   if (w <= 0 || h <= 0) return;
-  uint32_t cc = col(g, c);
+  uint32_t cc = c;
+  int once = (c >> 24) != 255;
   if (fill) { for (int yy = y; yy < y + h; yy++) hspan(g, x, x + w - 1, yy, cc); return; }
-  hspan(g, x, x + w - 1, y, cc); hspan(g, x, x + w - 1, y + h - 1, cc);
+  hspan(g, x, x + w - 1, y, cc);
+  if (!(once && h == 1)) hspan(g, x, x + w - 1, y + h - 1, cc);
   for (int yy = y + 1; yy < y + h - 1; yy++) {
     if (yy < 0 || yy >= g->h) continue;
-    if (x >= 0 && x < g->w) g->fb[yy * g->w + x] = cc;
+    if (x >= 0 && x < g->w) put(&g->fb[yy * g->w + x], cc);
     int xr = x + w - 1;
-    if (xr >= 0 && xr < g->w) g->fb[yy * g->w + xr] = cc;
+    if (xr >= 0 && xr < g->w && !(once && w == 1)) put(&g->fb[yy * g->w + xr], cc);
   }
 }
-void gpu_circ(Gpu *g, float fcx, float fcy, float fr, int c, int fill) {
+void gpu_circ(Gpu *g, float fcx, float fcy, float fr, uint32_t c, int fill) {
   dirty(g, fcx - fabsf(fr) - 1, fcy - fabsf(fr) - 1, fcx + fabsf(fr) + 1, fcy + fabsf(fr) + 1);
   int cx = (int)floorf(fcx), cy = (int)floorf(fcy), r = (int)floorf(fabsf(fr));
   if (r > 4096) r = 4096;
-  uint32_t cc = col(g, c);
+  uint32_t cc = c;
   int x = r, y = 0, d = 1 - r;
+  if ((c >> 24) != 255) {
+    if (!(c >> 24)) return;
+    if (fill) {
+      /* each row once, with the widest span the opaque algorithm draws on it (they are all centered) */
+      static int half[4097];
+      for (int i = 0; i <= r; i++) half[i] = -1;
+      while (x >= y) {
+        if (x > half[y]) half[y] = x;
+        if (y > half[x]) half[x] = y;
+        y++;
+        if (d < 0) d += 2 * y + 1; else { x--; d += 2 * (y - x) + 1; }
+      }
+      for (int i = 0; i <= r; i++) {
+        if (half[i] < 0) continue;
+        hspan(g, cx - half[i], cx + half[i], cy + i, cc);
+        if (i) hspan(g, cx - half[i], cx + half[i], cy - i, cc);
+      }
+      return;
+    }
+    while (x >= y) {     /* the 8 points of the step, skipping the repeated ones */
+      int P[8][2] = {{cx + x, cy + y}, {cx - x, cy + y}, {cx + x, cy - y}, {cx - x, cy - y},
+                     {cx + y, cy + x}, {cx - y, cy + x}, {cx + y, cy - x}, {cx - y, cy - x}};
+      for (int i = 0; i < 8; i++) {
+        int qx = P[i][0], qy = P[i][1], dup = 0;
+        for (int j = 0; j < i && !dup; j++) dup = P[j][0] == qx && P[j][1] == qy;
+        if (!dup && qx >= 0 && qy >= 0 && qx < g->w && qy < g->h) put(&g->fb[qy * g->w + qx], cc);
+      }
+      y++;
+      if (d < 0) d += 2 * y + 1; else { x--; d += 2 * (y - x) + 1; }
+    }
+    return;
+  }
   #define PL(px, py) do { int qx = (px), qy = (py); if (qx >= 0 && qy >= 0 && qx < g->w && qy < g->h) g->fb[qy * g->w + qx] = cc; } while (0)
   while (x >= y) {
     if (fill) { hspan(g, cx - x, cx + x, cy + y, cc); hspan(g, cx - x, cx + x, cy - y, cc); hspan(g, cx - y, cx + y, cy + x, cc); hspan(g, cx - y, cx + y, cy - x, cc); }
@@ -300,9 +370,33 @@ void gpu_circ(Gpu *g, float fcx, float fcy, float fr, int c, int fill) {
   #undef PL
 }
 
+/* ================= light and fog of texels =================
+ * The same per-channel formula as flat triangles, (int)(r*k + (fog - r*k)*ft), for each texel value; alpha is
+ * kept. A small cache per triangle (64 entries keyed by the texel) avoids recomputing repeated texels. */
+static void lit_begin(Gpu *g, float k, float ft) {
+  /* the cache stays valid while light, fog amount and fog color are the same (walls facing the same way) */
+  uint32_t fog = (uint32_t)g->fog_r | ((uint32_t)g->fog_g << 8) | ((uint32_t)g->fog_b << 16);
+  if (k == g->lit_k && ft == g->lit_ft && fog == g->lit_fog) return;
+  g->lit_k = k; g->lit_ft = ft; g->lit_fog = fog;
+  memset(g->lit_key, 0, sizeof g->lit_key);      /* key 0 (transparent) is never looked up: empty */
+}
+NOINLINE static uint32_t lit_miss(Gpu *g, uint32_t t, unsigned h) {
+  float k = g->lit_k, ft = g->lit_ft;
+  float r = (float)(t & 255) * k, gg = (float)((t >> 8) & 255) * k, b = (float)((t >> 16) & 255) * k;
+  uint32_t v = (pack((int)(r + (g->fog_r - r) * ft), (int)(gg + (g->fog_g - gg) * ft), (int)(b + (g->fog_b - b) * ft)) & 0xffffffu) | (t & 0xff000000u);
+  g->lit_key[h] = t; g->lit_val[h] = v;
+  return v;
+}
+static inline uint32_t lit_texel(Gpu *g, uint32_t t) {
+  unsigned h = (t * 0x9E3779B1u) >> 26;
+  return g->lit_key[h] == t ? g->lit_val[h] : lit_miss(g, t, h);
+}
+
 /* ================= rasterizers ================= */
-static void raster(Gpu *g, float x0, float y0, float w0, float x1, float y1, float w1, float x2, float y2, float w2, uint32_t c, int noz) {
+NOINLINE static void raster(Gpu *g, float x0, float y0, float w0, float x1, float y1, float w1, float x2, float y2, float w2, uint32_t c, int noz) {
   float t;
+  if (!(c >> 24)) return;                 /* alpha 0: nothing is written (neither color nor depth) */
+  const int opaque = (c >> 24) == 255;
   #define SW3(a, b) do { t = a; a = b; b = t; } while (0)
   if (y1 < y0) { SW3(x0, x1); SW3(y0, y1); SW3(w0, w1); }
   if (y2 < y0) { SW3(x0, x2); SW3(y0, y2); SW3(w0, w2); }
@@ -326,14 +420,19 @@ static void raster(Gpu *g, float x0, float y0, float w0, float x1, float y1, flo
     if (xe > W) xe = W;
     if (xs >= xe) continue;
     uint32_t *fb = g->fb + y * W; float *zb = g->zb + y * W;
-    if (noz) { for (int x = xs; x < xe; x++) fb[x] = c; continue; }
+    if (noz) {
+      if (opaque) for (int x = xs; x < xe; x++) fb[x] = c;
+      else for (int x = xs; x < xe; x++) fb[x] = blend(c, fb[x]);
+      continue;
+    }
     float span = xb - xa, dw = span > 0 ? (wb - wa) / span : 0, w = wa + (xs + 0.5f - xa) * dw;
-    for (int x = xs; x < xe; x++, w += dw) if (w > zb[x]) { zb[x] = w; fb[x] = c; }
+    if (opaque) { for (int x = xs; x < xe; x++, w += dw) if (w > zb[x]) { zb[x] = w; fb[x] = c; } }
+    else for (int x = xs; x < xe; x++, w += dw) if (w > zb[x]) { zb[x] = w; fb[x] = blend(c, fb[x]); }
   }
 }
 
 /* Textured: each vertex x, y, w (=1/z), u*w, v*w. Perspective-correct every 16 pixels. */
-static void raster_tex(Gpu *g, float x0, float y0, float w0, float s0, float t0, float x1, float y1, float w1, float s1, float t1,
+NOINLINE static void raster_tex(Gpu *g, float x0, float y0, float w0, float s0, float t0, float x1, float y1, float w1, float s1, float t1,
                        float x2, float y2, float w2, float s2, float t2) {
   float t;
   if (y1 < y0) { SW3(x0, x1); SW3(y0, y1); SW3(w0, w1); SW3(s0, s1); SW3(t0, t1); }
@@ -344,9 +443,13 @@ static void raster_tex(Gpu *g, float x0, float y0, float w0, float s0, float t0,
   float dy02 = y2 - y0;
   if (!(dy02 > 0)) return;
   const GpuImage *im = g->tex;
-  const uint8_t *px = im->px;
-  const int iw = im->w, rx = g->trx, ry = g->try_, rw = g->trw, rh = g->trh, pow2 = g->tpow2, mw = rw - 1, mh = rh - 1;
+  const uint32_t *px = im->px;
+  const uint8_t *ix = im->idx;            /* palette image: the 64-color table of the triangle (textable) */
   const uint32_t *tbl = g->textable;
+  const int iw = im->w, rx = g->trx, ry = g->try_, rw = g->trw, rh = g->trh, pow2 = g->tpow2, mw = rw - 1, mh = rh - 1;
+  /* other images: light and fog of the triangle none (texels as they are) or per texel value (cached) */
+  const int lit = !(g->lit_k == 1.0f && g->lit_ft == 0.0f);
+  uint32_t last_t = 0, last_v = 0;        /* the last texel lit (0 is transparent: never looked up) */
   int ys = (int)ceilf(y0 - 0.5f), ye = (int)ceilf(y2 - 0.5f);
   if (ys < 0) ys = 0;
   if (ye > H) ye = H;
@@ -370,12 +473,23 @@ static void raster_tex(Gpu *g, float x0, float y0, float w0, float s0, float t0,
       int n = xe - x < 16 ? xe - x : 16;
       float w1n = w + dw * n, s1n = ss + ds * n, t1n = tt + dq * n, u1 = s1n / w1n, v1 = t1n / w1n;
       float du = (u1 - u0) / n, dv = (v1 - v0) / n, u = u0, v = v0, ww = w;
-      for (int e = x + n; x < e; x++, u += du, v += dv, ww += dw) {
+      if (ix) for (int e = x + n; x < e; x++, u += du, v += dv, ww += dw) {
         if (ww > zb[x]) {
           int tu = (int)floorf(u), tv = (int)floorf(v);
           if (pow2) { tu &= mw; tv &= mh; } else { tu %= rw; if (tu < 0) tu += rw; tv %= rh; if (tv < 0) tv += rh; }
-          uint8_t c = px[(ry + tv) * iw + rx + tu];
+          uint8_t c = ix[(ry + tv) * iw + rx + tu];
           if (c != TRANSPARENT) { zb[x] = ww; fb[x] = tbl[c & 63]; }
+        }
+      }
+      else for (int e = x + n; x < e; x++, u += du, v += dv, ww += dw) {
+        if (ww > zb[x]) {
+          int tu = (int)floorf(u), tv = (int)floorf(v);
+          if (pow2) { tu &= mw; tv &= mh; } else { tu %= rw; if (tu < 0) tu += rw; tv %= rh; if (tv < 0) tv += rh; }
+          uint32_t c = px[(ry + tv) * iw + rx + tu];
+          if (!(c >> 24)) continue;      /* alpha 0: neither color nor depth */
+          if (lit) { if (c != last_t) { last_t = c; last_v = lit_texel(g, c); } c = last_v; }
+          zb[x] = ww;
+          fb[x] = (c >> 24) == 255 ? c : blend(c, fb[x]);
         }
       }
       w = w1n; ss = s1n; tt = t1n; u0 = u1; v0 = v1;
@@ -384,9 +498,9 @@ static void raster_tex(Gpu *g, float x0, float y0, float w0, float s0, float t0,
 }
 #undef SW3
 
-void gpu_tri2d(Gpu *g, float x0, float y0, float x1, float y1, float x2, float y2, int c) {
+void gpu_tri2d(Gpu *g, float x0, float y0, float x1, float y1, float x2, float y2, uint32_t c) {
   dirty(g, fminf(x0, fminf(x1, x2)), fminf(y0, fminf(y1, y2)), fmaxf(x0, fmaxf(x1, x2)), fmaxf(y0, fmaxf(y1, y2)));
-  raster(g, x0, y0, INFINITY, x1, y1, INFINITY, x2, y2, INFINITY, col(g, c), 1);
+  raster(g, x0, y0, INFINITY, x1, y1, INFINITY, x2, y2, INFINITY, c, 1);
 }
 
 /* next character of a UTF-8 text (invalid bytes count as '?') */
@@ -420,7 +534,7 @@ int gpu_font(Gpu *g, int id, int cw, int ch, int first, int gap, int mono, char 
     int ox = (i % cols) * cw, oy = (i / cols) * ch, w = 0;
     for (int y = 0; y < ch; y++)
       for (int x = cw - 1; x >= w; x--)
-        if (im->px[(oy + y) * im->w + ox + x] != TRANSPARENT) { w = x + 1; break; }
+        if (im->px[(oy + y) * im->w + ox + x] >> 24) { w = x + 1; break; }
     g->font_w[i] = (uint8_t)w;
   }
   g->font_id = id; g->font_cw = cw; g->font_ch = ch; g->font_first = first;
@@ -428,8 +542,9 @@ int gpu_font(Gpu *g, int id, int cw, int ch, int first, int gap, int mono, char 
   return 0;
 }
 
-/* letter of a custom font: returns how much it advances */
-static int font_glyph(Gpu *g, uint32_t cp, int x, int y, int c, int sc) {
+/* letter of a custom font: returns how much it advances. With tint, each pixel takes the RGB of c and
+ * alpha = pixel alpha * c alpha / 255 (t = a*ca + 128, (t + (t >> 8)) >> 8) */
+static int font_glyph(Gpu *g, uint32_t cp, int x, int y, uint32_t c, int tint, int sc) {
   const GpuImage *im = &g->images[g->font_id - 1];
   int i = (int)cp - g->font_first;
   if (i < 0 || i >= g->font_n || (!g->font_w[i] && cp != ' ')) {   /* not in the sheet: '?' or nothing */
@@ -443,27 +558,31 @@ static int font_glyph(Gpu *g, uint32_t cp, int x, int y, int c, int sc) {
     for (int py = 0; py < ch * sc; py++) {
       int yy = y + py;
       if (yy < 0 || yy >= g->h) continue;
-      const uint8_t *row = im->px + (oy + py / sc) * im->w + ox;
+      const uint32_t *row = im->px + (oy + py / sc) * im->w + ox;
       for (int px = 0; px < cw * sc; px++) {
-        uint8_t v = row[px / sc];
+        uint32_t v = row[px / sc];
         int xx = x + px;
-        if (v == TRANSPARENT || xx < 0 || xx >= g->w) continue;
-        g->fb[yy * g->w + xx] = c >= 0 ? col(g, c) : g->pal32[v & 63];
+        if (!(v >> 24) || xx < 0 || xx >= g->w) continue;
+        if (tint) {
+          uint32_t t = (v >> 24) * (c >> 24) + 128;
+          v = (c & 0xffffffu) | (((t + (t >> 8)) >> 8) << 24);
+        }
+        put(&g->fb[yy * g->w + xx], v);
       }
     }
   return (adv + g->font_gap) * sc;
 }
 
-int gpu_text(Gpu *g, const char *s, float fx, float fy, int c, int scale) {
+int gpu_text(Gpu *g, const char *s, float fx, float fy, uint32_t c, int tint, int scale) {
   int custom = g->font_id > 0 && g->font_id <= g->nimages;
   int sc = scale <= 0 ? (custom ? 1 : gpu_default_scale(g)) : scale > 16 ? 16 : scale;
   int x = (int)floorf(fx), y = (int)floorf(fy), cx = x, maxw = 0;
   int line = custom ? (g->font_ch + g->font_gap) * sc : 6 * sc;
-  uint32_t cc = col(g, c < 0 ? 63 : c);
+  uint32_t cc = c;
   while (*s) {
     uint32_t cp = utf8_next(&s);
     if (cp == '\n') { if (cx - x > maxw) maxw = cx - x; cx = x; y += line; continue; }
-    if (custom) { cx += font_glyph(g, cp, cx, y, c, sc); continue; }
+    if (custom) { cx += font_glyph(g, cp, cx, y, c, tint, sc); continue; }
     int bits = cp < 128 ? FONT[cp] : -1;
     if (bits < 0) bits = FONT['?'];
     if (bits && cx > -4 * sc && cx < g->w && y > -6 * sc && y < g->h) {
@@ -472,7 +591,7 @@ int gpu_text(Gpu *g, const char *s, float fx, float fy, int c, int scale) {
         if (py < 0 || py >= g->h) continue;
         int row = (bits >> ((4 - r / sc) * 3)) & 7;
         if (!row) continue;
-        for (int k = 0; k < 3 * sc; k++) if (row & (4 >> (k / sc))) { int qx = cx + k; if (qx >= 0 && qx < g->w) g->fb[py * g->w + qx] = cc; }
+        for (int k = 0; k < 3 * sc; k++) if (row & (4 >> (k / sc))) { int qx = cx + k; if (qx >= 0 && qx < g->w) put(&g->fb[py * g->w + qx], cc); }
       }
     }
     cx += 4 * sc;
@@ -500,7 +619,7 @@ static int cell(const GpuImage *im, int n, int *sx, int *sy, char *err) {
   *sx = (i % cols) * im->cw; *sy = (i / cols) * im->ch;
   return 0;
 }
-void gpu_draw_region(Gpu *g, const GpuImage *im, int sx, int sy, int sw, int sh, float fdx, float fdy, float fdw, float fdh, int flip) {
+NOINLINE void gpu_draw_region(Gpu *g, const GpuImage *im, int sx, int sy, int sw, int sh, float fdx, float fdy, float fdw, float fdh, int flip) {
   dirty(g, fdx, fdy, fdx + fabsf(fdw) + 1, fdy + fabsf(fdh) + 1);
   int dx = (int)floorf(fdx), dy = (int)floorf(fdy), dw = (int)lroundf(fdw), dh = (int)lroundf(fdh);
   if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || dw > 8192 || dh > 8192) return;
@@ -516,9 +635,9 @@ void gpu_draw_region(Gpu *g, const GpuImage *im, int sx, int sy, int sw, int sh,
   for (int y = y0; y < y1; y++) {
     int v = sy + (int)((long)(y - dy) * sh / dh);
     if (v < 0 || v >= im->h) continue;
-    const uint8_t *row = im->px + v * im->w;
+    const uint32_t *row = im->px + v * im->w;
     uint32_t *o = g->fb + y * g->w;
-    for (int x = x0; x < x1; x++) { int u = cols[x - x0]; if (u < 0) continue; uint8_t c = row[u]; if (c != TRANSPARENT) o[x] = g->pal32[c & 63]; }
+    for (int x = x0; x < x1; x++) { int u = cols[x - x0]; if (u < 0) continue; put(&o[x], row[u]); }
   }
 }
 int gpu_blit(Gpu *g, int id, float x, float y, int scale, int flip, char *err) {
@@ -562,10 +681,10 @@ void gpu_light(Gpu *g, float x, float y, float z) {
   float l = sqrtf(x * x + y * y + z * z); if (l == 0) l = 1;
   g->lx = x / l; g->ly = y / l; g->lz = z / l;
 }
-void gpu_fog(Gpu *g, float n, float f, int c) {
-  if (c < 0) { g->fog_on = 0; return; }
+void gpu_fog(Gpu *g, float n, float f, int on, uint32_t c) {
+  if (!on) { g->fog_on = 0; return; }
   g->fog_on = 1; g->fog_near = n; g->fog_far = f > n + 0.001f ? f : n + 0.001f;
-  g->fog_r = g->pal[(c & 63) * 3]; g->fog_g = g->pal[(c & 63) * 3 + 1]; g->fog_b = g->pal[(c & 63) * 3 + 2];
+  g->fog_r = (int)(c & 255); g->fog_g = (int)((c >> 8) & 255); g->fog_b = (int)((c >> 16) & 255);
 }
 void gpu_ident(Gpu *g) { static const float I[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; memcpy(g->m, I, sizeof I); }
 int gpu_mpush(Gpu *g) { if (g->msp >= 32) return -1; memcpy(g->mstack[g->msp++], g->m, sizeof g->m); return 0; }
@@ -600,7 +719,7 @@ int gpu_texture(Gpu *g, int id, int n, char *err) {
 void gpu_texrepeat(Gpu *g, float u, float v) { g->tru = u; g->trv = v; }
 
 /* triangle in world coordinates: light, camera, near clipping and raster */
-static void tri_world(Gpu *g, float ax, float ay, float az, float bx, float by, float bz, float cx, float cy, float cz, int c, const float *uv) {
+NOINLINE static void tri_world(Gpu *g, float ax, float ay, float az, float bx, float by, float bz, float cx, float cy, float cz, uint32_t c, const float *uv) {
   float ux = bx - ax, uy = by - ay, uz = bz - az, vx = cx - ax, vy = cy - ay, vz = cz - az;
   float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
   float facing = nx * (g->ex - ax) + ny * (g->ey - ay) + nz * (g->ez - az);
@@ -631,16 +750,20 @@ static void tri_world(Gpu *g, float ax, float ay, float az, float bx, float by, 
   int tex = uv && g->tex_on;
   uint32_t cc = 0;
   if (tex) {
-    for (int i = 0; i < 64; i++) {
-      float r = g->pal[i * 3] * k, gg = g->pal[i * 3 + 1] * k, b = g->pal[i * 3 + 2] * k;
-      g->textable[i] = pack((int)(r + (g->fog_r - r) * ft), (int)(gg + (g->fog_g - gg) * ft), (int)(b + (g->fog_b - b) * ft));
-    }
+    if (g->tex->idx)                      /* palette image: light and fog of the 64 colors */
+      for (int i = 0; i < 64; i++) {
+        uint32_t p = g->pal32[i];
+        float r = (float)(p & 255) * k, gg = (float)((p >> 8) & 255) * k, b = (float)((p >> 16) & 255) * k;
+        g->textable[i] = pack((int)(r + (g->fog_r - r) * ft), (int)(gg + (g->fog_g - gg) * ft), (int)(b + (g->fog_b - b) * ft));
+      }
+    else lit_begin(g, k, ft);             /* other textures: light and fog per texel (alpha from the texel) */
     float su = g->trw * g->tru, sv = g->trh * g->trv;
     for (int i = 0; i < 3; i++) { V[i][3] = uv[i * 2] * su; V[i][4] = uv[i * 2 + 1] * sv; }
-  } else {
-    int ci = (c & 63) * 3;
-    float r = g->pal[ci] * k, gg = g->pal[ci + 1] * k, b = g->pal[ci + 2] * k;
-    cc = pack((int)(r + (g->fog_r - r) * ft), (int)(gg + (g->fog_g - gg) * ft), (int)(b + (g->fog_b - b) * ft));
+  } else {                                /* flat color: light and fog change the RGB, alpha from the color */
+    if (!(c >> 24)) { g->tris++; return; }   /* alpha 0: nothing is drawn (it still counts) */
+    int cr = (int)(c & 255), cg = (int)((c >> 8) & 255), cb = (int)((c >> 16) & 255);
+    float r = cr * k, gg = cg * k, b = cb * k;
+    cc = (pack((int)(r + (g->fog_r - r) * ft), (int)(gg + (g->fog_g - gg) * ft), (int)(b + (g->fog_b - b) * ft)) & 0xffffffu) | (c & 0xff000000u);
     for (int i = 0; i < 3; i++) V[i][3] = V[i][4] = 0;
   }
   g->tris++;
@@ -671,7 +794,7 @@ static void tri_world(Gpu *g, float ax, float ay, float az, float bx, float by, 
   }
 }
 
-void gpu_draw(Gpu *g, const float *t, const float *uv, int n, int c, const uint8_t *colors) {
+void gpu_draw(Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors) {
   const float *m = g->m;
   g->sent += n;
   if (g->hw) { if (g->dirty2d) g->hw->flush2d(g); g->hw->tris(g, t, uv, n, c, colors); return; }
@@ -687,8 +810,8 @@ void gpu_draw(Gpu *g, const float *t, const float *uv, int n, int c, const uint8
     tri_world(g, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], colors ? colors[i] : c, uv ? uv + i * 6 : NULL);
   }
 }
-void gpu_prim(Gpu *g, int kind, int c) { if (kind >= 0 && kind < PRIM_COUNT) gpu_draw(g, g->prims[kind].t, g->prims[kind].uv, g->prims[kind].n, c, NULL); }
-void gpu_tri3(Gpu *g, const float *v, int c, const float *uv) { gpu_draw(g, v, uv, 1, c, NULL); }
+void gpu_prim(Gpu *g, int kind, uint32_t c) { if (kind >= 0 && kind < PRIM_COUNT) gpu_draw(g, g->prims[kind].t, g->prims[kind].uv, g->prims[kind].n, c, NULL); }
+void gpu_tri3(Gpu *g, const float *v, uint32_t c, const float *uv) { gpu_draw(g, v, uv, 1, c, NULL); }
 
 static void to_view(Gpu *g, float x, float y, float z, float *v) {
   const float *m = g->m;
@@ -702,8 +825,9 @@ int gpu_proj(Gpu *g, float x, float y, float z, float *o) {
   o[0] = g->w / 2.0f + v[0] * g->focal / v[2]; o[1] = g->h / 2.0f - v[1] * g->focal / v[2]; o[2] = v[2];
   return 1;
 }
-void gpu_line3(Gpu *g, float x0, float y0, float z0, float x1, float y1, float z1, int c) {
+void gpu_line3(Gpu *g, float x0, float y0, float z0, float x1, float y1, float z1, uint32_t c) {
   g->sent += 1;
+  if (!(c >> 24)) return;                 /* alpha 0: nothing is drawn */
   if (g->hw) {
     float p[3] = {x0, y0, z0}, q[3] = {x1, y1, z1};
     if (g->dirty2d) g->hw->flush2d(g);
@@ -721,13 +845,15 @@ void gpu_line3(Gpu *g, float x0, float y0, float z0, float x1, float y1, float z
   float ax = hw + a[0] * f / a[2], ay = hh - a[1] * f / a[2], aw = 1 / a[2], bx = hw + b[0] * f / b[2], by = hh - b[1] * f / b[2], bw = 1 / b[2];
   int steps = (int)ceilf(fmaxf(fabsf(bx - ax), fabsf(by - ay))) + 1;
   if (steps > 2048) steps = 2048;
-  uint32_t cc = col(g, c);
+  uint32_t cc = c;
+  int once = (c >> 24) != 255, px = -1, py = -1;   /* translucent: a pixel the previous step drew is not blended again */
   for (int i = 0; i < steps; i++) {
     float t = steps > 1 ? (float)i / (steps - 1) : 0;
     int qx = (int)floorf(ax + (bx - ax) * t), qy = (int)floorf(ay + (by - ay) * t);
+    if (once) { if (qx == px && qy == py) continue; px = qx; py = qy; }
     if (qx < 0 || qy < 0 || qx >= g->w || qy >= g->h) continue;
     float w = aw + (bw - aw) * t; int k = qy * g->w + qx;
-    if (w >= g->zb[k]) { g->zb[k] = w; g->fb[k] = cc; }
+    if (w >= g->zb[k]) { g->zb[k] = w; put(&g->fb[k], cc); }
   }
 }
 int gpu_tile3(Gpu *g, int id, int n, float x, float y, float z, float size, char *err) {
@@ -752,19 +878,41 @@ void gpu_billboard(Gpu *g, const GpuImage *im, int rx, int ry, int rw, int rh, f
     g->hw->billboard(g, im, rx, ry, rw, rh, x0, y0, x1, y1, v[2], ft);
     return;
   }
-  uint32_t cache[64];
-  for (int k = 0; k < 64; k++) {
-    float r = g->pal[k * 3], gg = g->pal[k * 3 + 1], b = g->pal[k * 3 + 2];
-    cache[k] = pack((int)(r + (g->fog_r - r) * ft), (int)(gg + (g->fog_g - gg) * ft), (int)(b + (g->fog_b - b) * ft));
+  if (im->idx) {                         /* palette image: fog of the 64 colors */
+    uint32_t cache[64];
+    for (int k = 0; k < 64; k++) {
+      uint32_t p = g->pal32[k];
+      float r = (float)(p & 255), gg = (float)((p >> 8) & 255), b = (float)((p >> 16) & 255);
+      cache[k] = pack((int)(r + (g->fog_r - r) * ft), (int)(gg + (g->fog_g - gg) * ft), (int)(b + (g->fog_b - b) * ft));
+    }
+    for (int py = y0 < 0 ? 0 : y0; py < (y1 > g->h ? g->h : y1); py++) {
+      int sy = ry + (int)((long)(py - y0) * rh / (y1 - y0)); if (sy >= ry + rh) sy = ry + rh - 1;
+      for (int qx = x0 < 0 ? 0 : x0; qx < (x1 > g->w ? g->w : x1); qx++) {
+        int sx = rx + (int)((long)(qx - x0) * rw / (x1 - x0)); if (sx >= rx + rw) sx = rx + rw - 1;
+        uint8_t c = im->idx[sy * im->w + sx];
+        if (c == TRANSPARENT) continue;
+        int kk = py * g->w + qx;
+        if (w > g->zb[kk]) { g->zb[kk] = w; g->fb[kk] = cache[c & 63]; }
+      }
+    }
+    return;
   }
+  /* fog per texel value (the same as a texture with k = 1: r*1 is exact) */
+  lit_begin(g, 1.0f, ft);
+  const int lit = ft != 0.0f;
+  uint32_t last_t = 0, last_v = 0;
   for (int py = y0 < 0 ? 0 : y0; py < (y1 > g->h ? g->h : y1); py++) {
     int sy = ry + (int)((long)(py - y0) * rh / (y1 - y0)); if (sy >= ry + rh) sy = ry + rh - 1;
     for (int qx = x0 < 0 ? 0 : x0; qx < (x1 > g->w ? g->w : x1); qx++) {
       int sx = rx + (int)((long)(qx - x0) * rw / (x1 - x0)); if (sx >= rx + rw) sx = rx + rw - 1;
-      uint8_t c = im->px[sy * im->w + sx];
-      if (c == TRANSPARENT) continue;
+      uint32_t c = im->px[sy * im->w + sx];
+      if (!(c >> 24)) continue;
       int kk = py * g->w + qx;
-      if (w > g->zb[kk]) { g->zb[kk] = w; g->fb[kk] = cache[c & 63]; }
+      if (w > g->zb[kk]) {
+        g->zb[kk] = w;
+        if (lit) { if (c != last_t) { last_t = c; last_v = lit_texel(g, c); } c = last_v; }
+        put(&g->fb[kk], c);
+      }
     }
   }
 }
