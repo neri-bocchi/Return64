@@ -16,6 +16,9 @@
 --    ones inside the field of view and closer than the maximum distance;
 --  * light comes baked: each zone has one mesh per light level, and each level is drawn with
 --    glLight(0, 0, 0) and glAmbient(level), so the shading does not depend on the direction of the faces;
+--  * colored light: each mesh uses one of the tinted copies of the atlas (d.tints) that tools/map.js writes
+--    for each light color, and animated lights (d.styles: letters a-z, m = normal, 10 per second) change the
+--    glAmbient of the meshes they light every frame;
 --  * collisions use the original brushes (convex solids), expanded by the body's box, like
 --    Quake's "hulls". A movement is a trace of a box against those solids.
 --
@@ -70,6 +73,19 @@ function bsp.load(d, op)
   m.far = op.far or 40
   m.atlas = image(d.atlas)
   m.levels = d.levels
+  -- colored light: one tinted copy of the atlas per light color (tools/map.js writes them)
+  m.tints = {}
+  for i, name in ipairs(d.tints or {d.atlas}) do
+    m.tints[i] = image(name)
+    if not m.tints[i] then error("bsp.load: missing image '" .. name .. "' (run tools/map.js again)", 2) end
+  end
+  -- animated light styles: brightness per step, 10 steps per second (a = 0, m = 1, z = 2)
+  m.styles, m.styleNow = {}, {}
+  for id, pat in pairs(d.styles or {}) do
+    local v = {}
+    for i = 1, #pat do v[i] = (pat:byte(i) - 97) / 12 end
+    m.styles[id] = v
+  end
   -- tree: nodes of 6 numbers (normal, distance, front, back); child > 0 node, <= 0 leaf -child
   local N = {}
   for i = 1, #d.nodes, 6 do
@@ -97,8 +113,12 @@ function bsp.load(d, op)
     end
     for i = 1, #u, 2 do uv[i], uv[i + 1] = u[i] * iw, u[i + 1] * ih end
     local zm = m.zones[e[1]].meshes
-    zm[#zm + 1] = e[2]                 -- light level
-    zm[#zm + 1] = glMkMesh(tris, uv)   -- id
+    local k = #zm
+    zm[k + 1] = e[2]                   -- light level
+    zm[k + 2] = glMkMesh(tris, uv)     -- id
+    zm[k + 3] = e.tint or 1            -- tinted atlas
+    zm[k + 4] = e.style or 0           -- animated style (0: steady)
+    zm[k + 5] = e.f or 0               -- how much of its light comes from the animated style
   end
   -- brushes for collisions: box and planes (normal, distance)
   m.brushes, m.grid = {}, {}
@@ -189,22 +209,25 @@ function World:draw(ex, ey, ez, tx, ty, tz)
     end
     if ok then np = np + 1; pass[np] = zn end
   end
-  -- one light level at a time
+  -- value of each animated style right now
+  local now = self.styleNow
+  local step = floor(time() * 10)
+  for id, v in pairs(self.styles) do now[id] = v[step % #v + 1] end
+  -- the meshes come sorted by tint and level: texture and brightness change only when needed
   local meshes = 0
   glLight(0, 0, 0)
-  glTexture(self.atlas)
-  local lev = self.levels
-  for level = 1, #lev do
-    local set = false
-    for i = 1, np do
-      local zm = pass[i].meshes
-      for k = 1, #zm, 2 do
-        if zm[k] == level then
-          if not set then glAmbient(lev[level]); set = true end
-          glMesh(zm[k + 1])
-          meshes = meshes + 1
-        end
-      end
+  local lev, tints = self.levels, self.tints
+  local curTint, curAmb = -1, -1
+  for i = 1, np do
+    local zm = pass[i].meshes
+    for k = 1, #zm, 5 do
+      local tint, st = zm[k + 2], zm[k + 3]
+      if tint ~= curTint then glTexture(tints[tint]); curTint = tint end
+      local a = lev[zm[k]]
+      if st > 0 then local f = zm[k + 4]; a = a * (1 - f + f * now[st]) end
+      if a ~= curAmb then glAmbient(a); curAmb = a end
+      glMesh(zm[k + 1])
+      meshes = meshes + 1
     end
   end
   glTexture(nil)

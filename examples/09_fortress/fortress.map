@@ -792,36 +792,47 @@
 "classname" "light"
 "origin" "128 -128 200"
 "light" "220"
+"_color" "255 190 110"
+"style" "1"
 }
 // entity 3
 {
 "classname" "light"
 "origin" "448 -128 200"
 "light" "220"
+"_color" "255 190 110"
+"style" "3"
 }
 // entity 4
 {
 "classname" "light"
 "origin" "128 -448 200"
 "light" "220"
+"_color" "255 190 110"
+"style" "3"
 }
 // entity 5
 {
 "classname" "light"
 "origin" "448 -448 200"
 "light" "220"
+"_color" "255 190 110"
+"style" "1"
 }
 // entity 6
 {
 "classname" "light"
 "origin" "672 -320 100"
 "light" "160"
+"_color" "255 190 110"
 }
 // entity 7
 {
 "classname" "light"
 "origin" "960 -320 200"
 "light" "220"
+"_color" "255 190 110"
+"style" "1"
 }
 // entity 8
 {
@@ -840,48 +851,61 @@
 "classname" "light"
 "origin" "1440 -160 290"
 "light" "220"
+"_color" "255 190 110"
+"style" "3"
 }
 // entity 11
 {
 "classname" "light"
 "origin" "1152 -960 20"
 "light" "220"
+"_color" "255 90 20"
+"style" "2"
 }
 // entity 12
 {
 "classname" "light"
 "origin" "1504 -960 20"
 "light" "220"
+"_color" "255 90 20"
+"style" "2"
 }
 // entity 13
 {
 "classname" "light"
 "origin" "1344 -800 250"
 "light" "160"
+"_color" "255 90 20"
 }
 // entity 14
 {
 "classname" "light"
 "origin" "1344 -1184 200"
 "light" "150"
+"_color" "255 90 20"
 }
 // entity 15
 {
 "classname" "light"
 "origin" "160 -1024 60"
 "light" "170"
+"_color" "110 200 160"
+"style" "5"
 }
 // entity 16
 {
 "classname" "light"
 "origin" "544 -896 60"
 "light" "150"
+"_color" "110 200 160"
 }
 // entity 17
 {
 "classname" "light"
 "origin" "256 -672 60"
 "light" "110"
+"_color" "255 190 110"
+"style" "1"
 }
 // entity 18
 {

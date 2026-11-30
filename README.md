@@ -147,16 +147,24 @@ end
 - `skip`: hides but is not drawn.
 - The ones starting with `*` glow on their own; `world:touching(body)` returns their name, for example for lava.
 
+**Lights** (`light` entities):
+- `light`: intensity, as in Quake (300 by default); it fades by 1 per unit of distance.
+- `_color`: color of the light, `"r g b"` from 0 to 1 or from 0 to 255. For each light color the compiler writes a tinted copy of the atlas next to the `.map` (`textures_tint2.png`, …) and each surface uses the copy of the color that lights it most.
+- `style`: animated light, like Quake's light styles: `1` torch flicker, `2` slow pulse, `3` candle, `4` strobe, `5` failing fluorescent.
+- `pattern`: an animated light of your own, with letters from `a` (dark) through `m` (normal) to `z` (double), 10 per second. For example `"mmamammmmammamamaaamammma"`.
+
+Surfaces lit mostly by an animated light go into meshes of their own, and `world:draw` changes their brightness every frame with `glAmbient`. In the fortress, colored and animated light raised the meshes from 109 to 238 (out of 512) and the triangles from 17,000 to 20,900.
+
 Point entities reach the game through `world:entities(class)`, with `x, y, z` in meters and all their keys.
 
 **Collisions and physics (`lib/bsp.lua`):** the original brushes are used, expanded by the body's box, like Quake's *hulls*.
 - `world:trace` moves a box up to the first thing it touches.
 - `world:move` adds Quake's physics: acceleration, friction, gravity, jumping, sliding along walls, steps up to 18 units and slopes up to 45°.
 
-**Cost in the fortress (16 lights, 86 brushes, 17,000 triangles):**
-- It uses between 5 and 8% of the CPU and up to 11,000 triangles per frame.
-- It takes 1 MB of VRAM.
-- The cartridge weighs 1.2 MB because the map travels as Lua tables.
+**Cost in the fortress (16 colored lights, 4 of them animated, 86 brushes, 20,900 triangles):**
+- It uses between 5 and 12% of the CPU and up to 15,500 triangles per frame.
+- It takes 1.4 MB of VRAM.
+- The cartridge weighs 1.5 MB because the map travels as Lua tables.
 
 **To play on Android** there are three ways:
 1. Export the game with `r64 export`, copy the `.html` to the phone and open it in Chrome. It works offline.

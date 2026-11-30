@@ -749,8 +749,38 @@ ${box(0, 512, 0, 512, 544, 192)}
     }
   });
   check('map: 09_fortress/map.lua is up to date with fortress.map', () => {
-    const r = mapTool.compile(fs.readFileSync(path.join(exDir, '09_fortress', 'fortress.map'), 'utf8'));
-    if (r.lua !== fs.readFileSync(path.join(exDir, '09_fortress', 'map.lua'), 'utf8')) throw new Error('regenerate with: node tools/map.js examples/09_fortress/fortress.map');
+    const dir = path.join(exDir, '09_fortress');
+    const atlas = decodePNG(fs.readFileSync(path.join(dir, 'textures.png')));
+    const r = mapTool.compile(fs.readFileSync(path.join(dir, 'fortress.map'), 'utf8'), { atlas });
+    const again = 'regenerate with: node tools/map.js examples/09_fortress/fortress.map';
+    if (r.lua !== fs.readFileSync(path.join(dir, 'map.lua'), 'utf8')) throw new Error(again);
+    // the tinted atlases for the colored lights
+    if (r.images.length !== 3) throw new Error('expected 3 tinted atlases, got ' + r.images.length);
+    for (const im of r.images) {
+      const f = decodePNG(fs.readFileSync(path.join(dir, im.name + '.png')));
+      if (f.w !== im.w || f.h !== im.h || !f.rgba.every((v, i) => v === im.rgba[i])) throw new Error(im.name + '.png: ' + again);
+    }
+  });
+  check('map: colored and animated lights', () => {
+    const atlas = { w: 2, h: 1, rgba: Uint8Array.from([200, 100, 50, 255, 0, 0, 0, 0]) };
+    const lit = (extra) => room(false).replace('"light" "300"', '"light" "300" ' + extra);
+    // white light: a single tint, no styles
+    let r = mapTool.compile(lit(''), { atlas });
+    eq([r.info.tints, r.info.styles, r.images.length], [1, 0, 0]);
+    // red light: a second tint, a red copy of the atlas (alpha unchanged) and meshes that use it
+    r = mapTool.compile(lit('"_color" "255 0 0"'), { atlas });
+    eq([r.info.tints, r.images[0].name, Array.from(r.images[0].rgba)], [2, 'textures_tint2', [200, 0, 0, 255, 0, 0, 0, 0]]);
+    if (!/tint = 2/.test(r.lua) || !/tints = \{"textures", "textures_tint2"\}/.test(r.lua)) throw new Error('meshes without tint');
+    // without the atlas, colored light falls back to white with a warning
+    r = mapTool.compile(lit('"_color" "1 0 0"'));
+    if (r.info.tints !== 1 || !r.warnings.some(w => /colored lights/.test(w))) throw new Error(JSON.stringify(r.warnings));
+    // style 2 and a custom pattern
+    r = mapTool.compile(lit('"style" "2"'), { atlas });
+    if (r.info.styles !== 1 || !/styles = \{\[2\] = "ghij/.test(r.lua) || !/style = 2, f = 1/.test(r.lua)) throw new Error('style 2 missing');
+    r = mapTool.compile(lit('"pattern" "azaz"'), { atlas });
+    if (!/\[32\] = "azaz"/.test(r.lua)) throw new Error('custom pattern missing');
+    r = mapTool.compile(lit('"style" "9"'), { atlas });
+    if (!r.warnings.some(w => /unknown style/.test(w))) throw new Error('no warning for style 9');
   });
   check('bsp: falling, standing, hitting a wall, tracing and drawing', () => {
     const data = mapTool.compile(room(false)).lua;

@@ -106,7 +106,8 @@ case "$($R build "$T/badc.lua" -o "$T/badc.r64" 2>&1)" in *"line 1: invalid colo
 # - legacy regression: cartridges built before color v2 (v4 and v3) draw exactly the same image as then
 for c in 01_hello:A 05_dungeon:A 09_fortress:none 06_bounce-v3:A; do
   g=${c%%:*}; p=${c#*:}; base=${g%-v3}; rom=tests/legacy/$g.r64
-  [ -e "$rom" ] || { gunzip -c "$rom.gz" > "$T/$g.r64"; rom=$T/$g.r64; }
+  # extracted under its own name: the examples loop below builds $T/<example>.r64 and would overwrite it
+  [ -e "$rom" ] || { gunzip -c "$rom.gz" > "$T/legacy-$g.r64"; rom=$T/legacy-$g.r64; }
   press=""; [ "$p" = A ] && press="--press A"
   gunzip -c "tests/legacy/$base-$p-sw.png.gz" > "$T/$g-expected.png"
   if $R test "$rom" --frames 150 $press --png "$T/$g-legacy.png" >/dev/null 2>&1 && cmp -s "$T/$g-expected.png" "$T/$g-legacy.png"
@@ -220,7 +221,7 @@ if [ -x ./r64n ] && command -v node >/dev/null 2>&1 && ./r64n test tests/gpu.lua
   done
   # legacy cartridges look the same with OpenGL as with software
   for c in 01_hello:A 05_dungeon:A 09_fortress:none 06_bounce-v3:A; do
-    g=${c%%:*}; p=${c#*:}; rom=tests/legacy/$g.r64; [ -e "$rom" ] || rom=$T/$g.r64
+    g=${c%%:*}; p=${c#*:}; rom=tests/legacy/$g.r64; [ -e "$rom" ] || rom=$T/legacy-$g.r64
     press=""; [ "$p" = A ] && press="--press A"
     limit=1; [ "$g" = 09_fortress ] && limit=2
     ./r64n test "$rom" --frames 150 $press --gpu --png "$T/$g-legacy-gl.png" >/dev/null 2>&1
