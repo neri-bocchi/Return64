@@ -1,0 +1,11 @@
+function init()
+  print(text("Hello ñ é ú", -999, -999, 7, 1), text("ABC\nDE", -999, -999))
+  font("letters", 8, 12)
+  print(text("Hello", -999, -999), text("I I", -999, -999, nil, 2), text("ñ", -999, -999), text("x", -999, -999, 7, 3))
+  font("letters", 8, 12, 32, 2, true)
+  print(text("Hello", -999, -999), text("I", -999, -999))
+  font()
+  print(text("A", -999, -999))
+  local ok, err = pcall(font, "letters", 0, 12)
+  print(ok, err ~= nil)
+end

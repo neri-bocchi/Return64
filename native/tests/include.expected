@@ -1,0 +1,7 @@
+5
+hello -- not a commentand 'this' neither
+one|two
+two|lines
+with ]] inside and "quotes" and \backslashes
+2	true
+main:9: here

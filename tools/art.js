@@ -1,0 +1,441 @@
+#!/usr/bin/env node
+// Return64 - generates the art (PNG) of the examples. All the art is original and drawn by code.
+// Usage: node tools/art.js
+const fs = require('fs');
+const path = require('path');
+const { encodePNG } = require('../cli/png.js');
+
+const EX = path.join(__dirname, '..', 'examples');
+
+// palette colors (4 levels per channel: 0, 85, 170, 255)
+const C = {
+  black: [0, 0, 0], white: [255, 255, 255], gray: [85, 85, 85], lgray: [170, 170, 170],
+  red: [255, 0, 0], dred: [170, 0, 0], orange: [255, 170, 0], yellow: [255, 255, 85], yellowf: [255, 255, 0],
+  skin: [255, 170, 85], skind: [170, 85, 0], brown: [170, 85, 0], dbrown: [85, 0, 0], olive: [85, 85, 0],
+  green: [0, 170, 0], lgreen: [85, 255, 85], dgreen: [0, 85, 0], blue: [0, 85, 255], dblue: [0, 0, 170],
+  cyan: [0, 255, 255], dcyan: [0, 170, 170], violet: [170, 0, 170], dviolet: [85, 0, 85], pink: [255, 85, 255],
+  brick: [170, 85, 85], mortar: [85, 85, 85], lblue: [170, 255, 255],
+};
+
+class Canvas {
+  constructor(w, h) { this.w = w; this.h = h; this.d = new Uint8Array(w * h * 4); }
+  set(x, y, c) {
+    x = Math.round(x); y = Math.round(y);
+    if (x < 0 || y < 0 || x >= this.w || y >= this.h || !c) return;
+    const o = (y * this.w + x) * 4;
+    this.d[o] = c[0]; this.d[o + 1] = c[1]; this.d[o + 2] = c[2]; this.d[o + 3] = 255;
+  }
+  get(x, y) { if (x < 0 || y < 0 || x >= this.w || y >= this.h) return 0; return this.d[(y * this.w + x) * 4 + 3]; }
+  rect(x, y, w, h, c) { for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) this.set(x + i, y + j, c); }
+  ellipse(cx, cy, rx, ry, c) {
+    for (let y = Math.floor(cy - ry); y <= Math.ceil(cy + ry); y++) for (let x = Math.floor(cx - rx); x <= Math.ceil(cx + rx); x++) {
+      const dx = (x - cx) / rx, dy = (y - cy) / ry;
+      if (dx * dx + dy * dy <= 1) this.set(x, y, c);
+    }
+  }
+  circle(cx, cy, r, c) { this.ellipse(cx, cy, r, r, c); }
+  line(x0, y0, x1, y1, c) {
+    const n = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0), 1);
+    for (let i = 0; i <= n; i++) this.set(x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n, c);
+  }
+  // 1 pixel outline around the opaque pixels, only inside the region (x, y, w, h)
+  outline(x0, y0, w, h, c) {
+    const marks = [];
+    for (let y = y0; y < y0 + h; y++) for (let x = x0; x < x0 + w; x++) {
+      if (this.get(x, y)) continue;
+      const neighbor = [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dy]) => {
+        const nx = x + dx, ny = y + dy;
+        return nx >= x0 && ny >= y0 && nx < x0 + w && ny < y0 + h && this.get(nx, ny);
+      });
+      if (neighbor) marks.push([x, y]);
+    }
+    for (const [x, y] of marks) this.set(x, y, c);
+  }
+  save(file) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, encodePNG(this.w, this.h, this.d));
+    console.log('OK  ' + path.relative(path.join(__dirname, '..'), file) + `  ${this.w}x${this.h}`);
+  }
+}
+
+// deterministic noise
+let seed = 1;
+const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+
+// ================= 04_platforms =================
+function hero() {
+  const L = new Canvas(64, 16);
+  const frame = (f, legs, armsUp) => {
+    const o = f * 16;
+    L.rect(o + 4, 1, 8, 2, C.brown);           // hair
+    L.rect(o + 4, 3, 8, 4, C.skin);             // face
+    L.rect(o + 4, 3, 2, 1, C.brown);
+    L.set(o + 10, 4, C.black); L.set(o + 10, 5, C.black);   // eye (looks to the right)
+    L.rect(o + 4, 7, 8, 4, C.red);             // t-shirt
+    L.rect(o + 4, 11, 8, 2, C.dblue);           // trousers
+    if (armsUp) { L.rect(o + 2, 4, 2, 4, C.skin); L.rect(o + 12, 4, 2, 4, C.skin); }
+    else { L.rect(o + 3, 8, 1, 3, C.skin); L.rect(o + 12, 8, 1, 3, C.skin); }
+    for (const [x, y, w] of legs) { L.rect(o + x, y, 2, 15 - y, C.dblue); L.rect(o + x - (w > 2 ? 1 : 0), 15, w, 1, C.black); }
+    L.outline(o, 0, 16, 16, C.black);
+  };
+  frame(0, [[5, 13, 3], [9, 13, 3]]);               // idle
+  frame(1, [[3, 13, 3], [10, 13, 3]]);              // step 1
+  frame(2, [[6, 13, 2], [8, 13, 3]]);               // step 2
+  frame(3, [[4, 12, 3], [10, 13, 3]], true);        // jump
+  L.save(path.join(EX, '04_platforms', 'hero.png'));
+}
+
+function blocks() {
+  const L = new Canvas(96, 16);
+  seed = 7;
+  // 1 grass
+  L.rect(0, 0, 16, 16, C.brown);
+  for (let i = 0; i < 14; i++) L.set(rnd() * 16, 5 + rnd() * 11, C.dbrown);
+  L.rect(0, 0, 16, 4, C.green);
+  for (let x = 0; x < 16; x += 2) L.set(x, 4 + (x % 4 === 0 ? 1 : 0), C.green);
+  for (let i = 0; i < 6; i++) L.set(rnd() * 16, rnd() * 3, C.lgreen);
+  // 2 dirt
+  L.rect(16, 0, 16, 16, C.brown);
+  for (let i = 0; i < 18; i++) L.set(16 + rnd() * 16, rnd() * 16, C.dbrown);
+  // 3 brick
+  L.rect(32, 0, 16, 16, C.brick);
+  for (let y = 0; y < 16; y += 4) {
+    L.rect(32, y + 3, 16, 1, C.mortar);
+    const off = (y / 4) % 2 ? 4 : 0;
+    for (let x = off; x < 16; x += 8) L.rect(32 + x, y, 1, 3, C.mortar);
+  }
+  // 4 and 5 coin (spinning)
+  L.ellipse(48 + 7.5, 7.5, 6, 7, C.orange); L.ellipse(48 + 7.5, 7.5, 4.5, 5.5, C.yellow); L.rect(48 + 7, 4, 2, 8, C.orange); L.set(48 + 5, 4, C.white);
+  L.ellipse(64 + 7.5, 7.5, 2.5, 7, C.orange); L.rect(64 + 7, 2, 1, 12, C.yellow);
+  // 6 cloud
+  L.circle(80 + 5, 9, 4, C.white); L.circle(80 + 10, 8, 5, C.white); L.circle(80 + 7, 6, 4, C.white); L.rect(80 + 2, 10, 13, 3, C.white);
+  L.rect(80 + 3, 12, 11, 1, C.lblue);
+  L.save(path.join(EX, '04_platforms', 'blocks.png'));
+}
+
+// ================= 05_dungeon (first-person shooter) =================
+function monster() {
+  // "Dungeon eye": a floating creature. 5 frames of 32x32: float1, float2, attack, hurt, dead
+  const L = new Canvas(160, 32);
+  const body = (o, dy, colors, eye, mouth) => {
+    const [dark, mid, light] = colors;
+    // tentacles
+    for (let t = -1; t <= 1; t++) {
+      for (let k = 0; k < 7; k++) {
+        const x = o + 16 + t * 6 + Math.sin(k * 0.9 + dy + t) * 1.5, y = 24 + dy + k;
+        L.rect(x, y, 2, 1, dark);
+      }
+    }
+    L.circle(o + 16, 14 + dy, 11, dark);
+    L.circle(o + 16, 14 + dy, 10, mid);
+    L.circle(o + 13, 10 + dy, 4, light);
+    L.circle(o + 16, 14 + dy, 10, null);
+    L.ellipse(o + 16, 16 + dy, 9, 7, mid);
+    // horns
+    L.line(o + 8, 6 + dy, o + 5, 1 + dy, C.lgray); L.line(o + 24, 6 + dy, o + 27, 1 + dy, C.lgray);
+    if (eye === 'open') {
+      L.circle(o + 16, 12 + dy, 5.5, C.white);
+      L.circle(o + 16, 12 + dy, 3, C.red);
+      L.circle(o + 16, 12 + dy, 1.2, C.black);
+      L.set(o + 14, 10 + dy, C.white);
+    } else if (eye === 'closed') {
+      L.rect(o + 11, 12 + dy, 11, 2, C.black);
+    }
+    if (mouth === 'open') {
+      L.ellipse(o + 16, 20 + dy, 6, 3.5, C.black);
+      for (let x = -4; x <= 4; x += 2) { L.set(o + 16 + x, 17 + dy, C.white); L.set(o + 16 + x + 1, 23 + dy, C.white); }
+    } else L.rect(o + 12, 20 + dy, 9, 1, dark);
+    L.outline(o, 0, 32, 32, C.black);
+  };
+  body(0, 0, [C.dviolet, C.violet, C.pink], 'open', 'closed');
+  body(32, 1, [C.dviolet, C.violet, C.pink], 'open', 'closed');
+  body(64, 0, [C.dviolet, C.violet, C.pink], 'open', 'open');
+  body(96, 0, [C.violet, C.pink, C.white], 'closed', 'open');
+  // dead: puddle
+  L.ellipse(128 + 16, 27, 14, 4, C.dviolet); L.ellipse(128 + 16, 27, 11, 3, C.violet);
+  L.ellipse(128 + 9, 28, 3, 1.5, C.dred); L.ellipse(128 + 22, 26, 2.5, 1.2, C.dred);
+  L.line(128 + 10, 25, 128 + 6, 21, C.lgray); L.line(128 + 21, 25, 128 + 25, 22, C.lgray);
+  L.outline(128, 0, 32, 32, C.black);
+  L.save(path.join(EX, '05_dungeon', 'monster.png'));
+}
+
+function weapon() {
+  // First-person plasma launcher. 2 frames of 64x48: idle and firing
+  const L = new Canvas(128, 48);
+  const paint = (o, firing) => {
+    const dy = firing ? 3 : 0;
+    // weapon body (trapezoid)
+    for (let y = 14; y < 48; y++) {
+      const t = (y - 14) / 34, width = 8 + t * 16;
+      L.rect(o + 32 - width / 2, y + dy, width, 1, y % 6 === 0 ? C.gray : C.lgray);
+    }
+    L.rect(o + 26, 26 + dy, 12, 3, C.gray);
+    L.rect(o + 28, 34 + dy, 8, 2, C.gray);
+    // energy coil
+    for (let y = 16; y < 26; y += 3) L.rect(o + 28, y + dy, 8, 1, C.cyan);
+    L.rect(o + 29, 8 + dy, 6, 7, C.gray);
+    L.rect(o + 30, 6 + dy, 4, 2, firing ? C.white : C.cyan);
+    // hands
+    L.ellipse(o + 18, 44 + dy, 7, 6, C.skin); L.ellipse(o + 46, 44 + dy, 7, 6, C.skin);
+    L.rect(o + 14, 40 + dy, 9, 2, C.skind); L.rect(o + 42, 40 + dy, 9, 2, C.skind);
+    if (firing) {
+      for (let k = 0; k < 8; k++) {
+        const a = k * Math.PI / 4;
+        L.line(o + 32, 4, o + 32 + Math.cos(a) * 9, 4 + Math.sin(a) * 6, k % 2 ? C.yellow : C.cyan);
+      }
+      L.circle(o + 32, 4, 3.5, C.white);
+    }
+    L.outline(o, 0, 64, 48, C.black);
+  };
+  paint(0, false);
+  paint(64, true);
+  L.save(path.join(EX, '05_dungeon', 'weapon.png'));
+}
+
+function items() {
+  // 3 frames of 16x16: medkit, plasma battery, plasma shot
+  const L = new Canvas(48, 16);
+  L.rect(1, 4, 14, 11, C.white); L.rect(1, 4, 14, 2, C.lgray); L.rect(5, 1, 6, 3, C.lgray);
+  L.rect(6, 6, 4, 8, C.red); L.rect(4, 8, 8, 4, C.red);
+  L.outline(0, 0, 16, 16, C.black);
+  L.rect(16 + 4, 2, 8, 13, C.green); L.rect(16 + 6, 0, 4, 2, C.lgray);
+  L.rect(16 + 5, 4, 2, 9, C.lgreen); for (let y = 4; y < 13; y += 3) L.rect(16 + 8, y, 3, 1, C.cyan);
+  L.outline(16, 0, 16, 16, C.black);
+  L.circle(32 + 7.5, 7.5, 6, C.cyan); L.circle(32 + 7.5, 7.5, 4, C.lblue); L.circle(32 + 7.5, 7.5, 2, C.white);
+  L.save(path.join(EX, '05_dungeon', 'items.png'));
+}
+
+function textures() {
+  // 4 textures of 32x32 (power of 2: they repeat fast): stone, mossy stone, floor, ceiling
+  const L = new Canvas(128, 32);
+  seed = 11;
+  const STONE = [[85, 85, 85], [170, 85, 85], [85, 85, 85], [170, 170, 170]];
+  const stone = (o, moss) => {
+    L.rect(o, 0, 32, 32, C.black);                       // mortar
+    for (let row = 0; row < 4; row++) {
+      const off = row % 2 ? 8 : 0;
+      for (let k = -1; k < 3; k++) {
+        const x0 = o + k * 16 + off + 1, y0 = row * 8 + 1;
+        const base = STONE[Math.floor(rnd() * 3)];
+        for (let y = y0; y < y0 + 7; y++) for (let x = Math.max(o, x0); x < Math.min(o + 32, x0 + 15); x++) {
+          let c = base;
+          if (y === y0 || x === x0) c = STONE[3];          // lit edge
+          else if (y === y0 + 6) c = [85, 0, 0];        // bottom shadow
+          if (rnd() < 0.12) c = C.gray;
+          L.set(x, y, c);
+        }
+      }
+    }
+    if (moss) for (let i = 0; i < 90; i++) {
+      const x = o + rnd() * 32, y = 18 + Math.pow(rnd(), 0.6) * 14;
+      L.set(x, y, rnd() < 0.5 ? C.dgreen : C.green);
+    }
+  };
+  stone(0, false);
+  stone(32, true);
+  // floor: large dark slabs
+  L.rect(64, 0, 32, 32, [85, 85, 85]);
+  for (let i = 0; i < 120; i++) L.set(64 + rnd() * 32, rnd() * 32, rnd() < 0.5 ? [85, 85, 0] : [0, 0, 0]);
+  L.rect(64, 15, 32, 2, C.black); L.rect(64 + 15, 0, 2, 15, C.black); L.rect(64 + 4, 17, 2, 15, C.black);
+  L.rect(64, 0, 32, 1, [170, 170, 170]); L.rect(64, 17, 32, 1, [170, 170, 170]);
+  // ceiling: planks
+  L.rect(96, 0, 32, 32, [0, 0, 85]);
+  for (let x = 0; x < 32; x += 8) { L.rect(96 + x, 0, 1, 32, C.black); L.rect(96 + x + 1, 0, 1, 32, [85, 85, 170]); }
+  for (let i = 0; i < 40; i++) L.set(96 + rnd() * 32, rnd() * 32, C.black);
+  L.save(path.join(EX, '05_dungeon', 'textures.png'));
+}
+
+// ---------- 3D knight of the dungeon: 10 materials of 16x16 for the primitives ----------
+// 1 bluish steel, 2 light steel, 3 chain mail, 4 gold, 5 cape, 6 shield, 7 bone, 8 blade, 9 leather, 10 breastplate
+function knight() {
+  const L = new Canvas(160, 16);
+  seed = 64;
+  const cell = (n, f) => { const o = (n - 1) * 16; for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) L.set(o + x, y, f(x, y)); };
+  // metal plate with a bevel (light at the top left, shadow at the bottom right) and hammered
+  const plate = (base, lit, shade, edge) => (x, y) => {
+    if (x === 0 || y === 0 || x === 15 || y === 15) return edge;
+    if (x === 1 || y === 1) return lit;
+    if (x === 14 || y === 14) return shade;
+    const r = rnd();
+    return r < 0.08 ? shade : r < 0.14 ? lit : base;
+  };
+  const rivets = (n, c, cs) => { const o = (n - 1) * 16; for (const [x, y] of [[3, 3], [12, 3], [3, 12], [12, 12]]) { L.set(o + x, y, c); L.set(o + x + 1, y + 1, cs); } };
+
+  cell(1, plate([85, 85, 170], [170, 170, 255], [0, 0, 85], [0, 0, 0]));
+  rivets(1, C.lgray, [0, 0, 85]);
+  L.line(16 * 0 + 5, 7, 10, 9, [0, 0, 85]);                                   // scratch
+  cell(2, plate(C.lgray, C.white, C.gray, C.gray));
+  rivets(2, C.white, C.gray);
+  // chain mail: interlocking rings
+  cell(3, (x, y) => {
+    const fx = (x + (Math.floor(y / 4) % 2) * 2) % 4, fy = y % 4;
+    if (fy === 3 || fx === 3) return [0, 0, 85];
+    if (fx === 0 && fy === 0) return C.white;
+    return (fx + fy) % 2 ? C.lgray : C.gray;
+  });
+  // engraved gold
+  cell(4, (x, y) => {
+    if (y === 0 || x === 0) return C.yellow;
+    if (y === 15 || x === 15) return C.brown;
+    if ((x + y) % 6 === 0) return C.orange;
+    return rnd() < 0.1 ? C.yellow : C.yellowf;
+  });
+  // cape: red cloth with vertical folds and a golden trim at the bottom
+  cell(5, (x, y) => {
+    if (y >= 13) return y === 13 ? C.dbrown : (x % 3 ? C.yellowf : C.orange);
+    const p = x % 5;
+    return p === 0 ? [85, 0, 0] : p === 1 ? C.red : rnd() < 0.05 ? [85, 0, 0] : C.dred;
+  });
+  // shield: wooden boards with an iron rim and a golden chevron
+  cell(6, (x, y) => {
+    if (x < 2 || y < 2 || x > 13 || y > 13) return (x + y) % 5 ? C.gray : C.lgray;
+    const v = Math.abs(x - 7.5);
+    if (y - 4 >= v * 0.9 - 0.5 && y - 4 <= v * 0.9 + 2.5) return C.yellowf;
+    if (x % 4 === 1) return C.dbrown;
+    return rnd() < 0.15 ? C.olive : C.brown;
+  });
+  // bone: cream with cracks
+  cell(7, (x, y) => (rnd() < 0.1 ? [170, 170, 85] : y > 12 ? [170, 170, 85] : [255, 255, 170]));
+  L.line(16 * 6 + 4, 3, 16 * 6 + 7, 8, [85, 85, 0]); L.line(16 * 6 + 7, 8, 16 * 6 + 6, 12, [85, 85, 0]);
+  // sword blade: shiny steel with a central fuller
+  cell(8, (x, y) => (y === 7 || y === 8 ? C.lgray : y < 2 || y > 13 ? C.gray : y < 7 ? C.white : C.lblue));
+  // stitched leather
+  cell(9, (x, y) => ((y === 3 || y === 12) && x % 3 === 0 ? C.yellow : y < 2 || y > 13 ? C.dbrown : rnd() < 0.12 ? C.dbrown : C.brown));
+  // breastplate: light steel with a golden cross
+  cell(10, plate(C.lgray, C.white, C.gray, C.gray));
+  const o = 9 * 16;
+  L.rect(o + 7, 3, 2, 10, C.yellowf); L.rect(o + 4, 5, 8, 2, C.yellowf);
+  L.rect(o + 9, 4, 1, 9, C.orange); L.rect(o + 5, 7, 7, 1, C.orange);
+  L.save(path.join(EX, '05_dungeon', 'knight.png'));
+}
+
+// ---------- Bounce: a bold letter font with a gradient and a shadow (sheet of 16 x 6 letters of 8x12) ----------
+function bounceFont() {
+  require('../src/font.js');
+  const T = globalThis.R64.FONT.table;
+  const L = new Canvas(16 * 8, 6 * 12);
+  const gradient = [C.yellow, C.yellow, C.yellowf, C.yellowf, C.orange, C.orange, [255, 85, 0], [255, 85, 0], C.red, C.red];
+  for (let code = 32; code < 128; code++) {
+    const bits = T[code] < 0 ? 0 : T[code], i = code - 32, ox = (i % 16) * 8, oy = Math.floor(i / 16) * 12;
+    const on = (r, k) => (bits >> ((4 - r) * 3)) & (4 >> k);
+    for (let r = 0; r < 5; r++) for (let k = 0; k < 3; k++) if (on(r, k)) L.rect(ox + k * 2 + 1, oy + r * 2 + 1, 2, 2, C.dbrown);   // shadow
+    for (let r = 0; r < 5; r++) for (let k = 0; k < 3; k++) if (on(r, k)) {
+      L.set(ox + k * 2, oy + r * 2, gradient[r * 2]); L.set(ox + k * 2 + 1, oy + r * 2, gradient[r * 2]);
+      L.set(ox + k * 2, oy + r * 2 + 1, gradient[r * 2 + 1]); L.set(ox + k * 2 + 1, oy + r * 2 + 1, gradient[r * 2 + 1]);
+    }
+  }
+  L.save(path.join(EX, '06_bounce', 'letters.png'));
+}
+
+// ---------- 09_fortress: atlas of 8 textures of 32x32 (4 columns x 2 rows) for tools/map.js ----------
+// stone, brick, tile, wood, moss, metal, *lava, rune (the names go in "textures" of the .map)
+function fortress() {
+  const L = new Canvas(128, 64);
+  seed = 29;
+  const cell = (n) => [(n % 4) * 32, Math.floor(n / 4) * 32];
+  const noise = (o, p, k, cols) => { for (let i = 0; i < k; i++) L.set(o + rnd() * 32, p + rnd() * 32, cols[Math.floor(rnd() * cols.length)]); };
+  // 0 stone: large irregular blocks, light colored (the baked lighting darkens them)
+  {
+    const [o, p] = cell(0);
+    L.rect(o, p, 32, 32, [85, 85, 85]);
+    const rows = [0, 10, 21, 32];
+    for (let f = 0; f < 3; f++) {
+      const cuts = f === 1 ? [0, 12, 26, 32] : [0, 18, 32];
+      for (let k = 0; k + 1 < cuts.length; k++) {
+        const x0 = o + cuts[k], x1 = o + cuts[k + 1], y0 = p + rows[f], y1 = p + rows[f + 1];
+        const base = rnd() < 0.5 ? [170, 170, 170] : [170, 170, 85];
+        for (let y = y0 + 1; y < y1; y++) for (let x = x0 + 1; x < x1; x++) {
+          let c = base;
+          if (y === y0 + 1 || x === x0 + 1) c = [255, 255, 170];
+          else if (y === y1 - 1 || x === x1 - 1) c = [85, 85, 85];
+          else if (rnd() < 0.1) c = [85, 85, 85];
+          L.set(x, y, c);
+        }
+      }
+    }
+  }
+  // 1 brick: 8 pixel courses with a joint
+  {
+    const [o, p] = cell(1);
+    L.rect(o, p, 32, 32, [85, 85, 85]);
+    for (let f = 0; f < 4; f++) for (let k = -1; k < 2; k++) {
+      const x0 = o + k * 16 + (f % 2 ? 8 : 0), y0 = p + f * 8;
+      const base = rnd() < 0.3 ? [170, 85, 0] : [170, 85, 85];
+      for (let y = y0 + 1; y < y0 + 8; y++) for (let x = Math.max(o, x0 + 1); x < Math.min(o + 32, x0 + 16); x++) {
+        L.set(x, y, y === y0 + 1 ? [255, 170, 170] : y === y0 + 7 ? [85, 0, 0] : rnd() < 0.15 ? [170, 85, 0] : base);
+      }
+    }
+  }
+  // 2 tile: four square slabs with a border
+  {
+    const [o, p] = cell(2);
+    for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) {
+      const x0 = o + i * 16, y0 = p + j * 16, base = (i + j) % 2 ? [170, 170, 170] : [170, 170, 85];
+      L.rect(x0, y0, 16, 16, base);
+      L.rect(x0, y0, 16, 1, [255, 255, 255]); L.rect(x0, y0, 1, 16, [255, 255, 255]);
+      L.rect(x0, y0 + 15, 16, 1, [85, 85, 85]); L.rect(x0 + 15, y0, 1, 16, [85, 85, 85]);
+    }
+    for (let i = 0; i < 40; i++) L.set(o + rnd() * 32, p + rnd() * 32, [85, 85, 85]);
+  }
+  // 3 wood: vertical planks with grain
+  {
+    const [o, p] = cell(3);
+    L.rect(o, p, 32, 32, [170, 85, 0]);
+    for (let x = 0; x < 32; x += 8) {
+      L.rect(o + x, p, 1, 32, [85, 0, 0]);
+      for (let y = 0; y < 32; y++) if (rnd() < 0.35) L.set(o + x + 2 + Math.floor(rnd() * 5), p + y, [255, 170, 85]);
+    }
+    for (const [x, y] of [[3, 6], [12, 22], [27, 13]]) L.circle(o + x, p + y, 1, [85, 0, 0]);
+  }
+  // 4 moss: dark stone with moss hanging from the top
+  {
+    const [o, p] = cell(4);
+    L.rect(o, p, 32, 32, [85, 85, 85]);
+    for (let f = 0; f < 4; f++) for (let k = -1; k < 2; k++) {
+      const x0 = o + k * 16 + (f % 2 ? 8 : 0), y0 = p + f * 8;
+      for (let y = y0 + 1; y < y0 + 8; y++) for (let x = Math.max(o, x0 + 1); x < Math.min(o + 32, x0 + 16); x++) L.set(x, y, rnd() < 0.2 ? [85, 85, 85] : [170, 170, 170]);
+    }
+    for (let i = 0; i < 160; i++) {
+      const x = o + rnd() * 32, y = p + Math.pow(rnd(), 1.8) * 32;
+      L.set(x, y, rnd() < 0.5 ? [0, 170, 0] : [85, 170, 0]);
+    }
+  }
+  // 5 metal: plate with rivets
+  {
+    const [o, p] = cell(5);
+    L.rect(o, p, 32, 32, [85, 170, 170]);
+    L.rect(o, p, 32, 1, [170, 255, 255]); L.rect(o, p, 1, 32, [170, 255, 255]);
+    L.rect(o, p + 31, 32, 1, [0, 85, 85]); L.rect(o + 31, p, 1, 32, [0, 85, 85]);
+    L.rect(o, p + 15, 32, 2, [0, 85, 85]);
+    for (const [x, y] of [[4, 4], [27, 4], [4, 11], [27, 11], [4, 20], [27, 20], [4, 27], [27, 27]]) { L.set(o + x, p + y, [255, 255, 255]); L.set(o + x + 1, p + y + 1, [0, 85, 85]); }
+    noise(o, p, 30, [[85, 170, 170], [0, 85, 85]]);
+  }
+  // 6 lava: glows by itself (in the map it starts with *)
+  {
+    const [o, p] = cell(6);
+    for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
+      const v = Math.sin(x * 0.4 + Math.sin(y * 0.3) * 2) + Math.sin(y * 0.35 + Math.sin(x * 0.25) * 2);
+      L.set(o + x, p + y, v > 1.1 ? [255, 255, 85] : v > 0.2 ? [255, 170, 0] : v > -0.8 ? [255, 85, 0] : [170, 0, 0]);
+    }
+  }
+  // 7 rune: stone with a glowing carved symbol
+  {
+    const [o, p] = cell(7);
+    L.rect(o, p, 32, 32, [85, 85, 170]);
+    noise(o, p, 60, [[85, 85, 85], [0, 0, 85]]);
+    const v = [0, 170, 255];
+    L.line(o + 16, p + 4, o + 16, p + 28, v); L.line(o + 16, p + 8, o + 8, p + 16, v); L.line(o + 16, p + 8, o + 24, p + 16, v);
+    L.line(o + 8, p + 16, o + 16, p + 24, v); L.line(o + 24, p + 16, o + 16, p + 24, v);
+  }
+  L.save(path.join(EX, '09_fortress', 'textures.png'));
+}
+
+hero();
+blocks();
+textures();
+monster();
+weapon();
+items();
+bounceFont();
+knight();
+fortress();

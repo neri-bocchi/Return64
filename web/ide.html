@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Return64 IDE</title>
+<style>
+  :root {
+    --bg: #0f0f17; --panel: #161622; --panel2: #1d1d2c; --line: #2a2a3d; --fg: #e4e4ee; --dim: #8b8ba3;
+    --accent: #ffd23f; --red: #ff6b6b; --kw: #ff8fb1; --str: #a5e075; --num: #ffb86b; --com: #6b6b85; --fn: #7cc7ff; --const: #c9a0ff; --std: #6be0c8;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .logo { font: 900 18px var(--mono); color: var(--accent); text-shadow: 2px 2px 0 #c02040; margin-right: 8px; letter-spacing: 1px; }
+  button, select, .btn { background: var(--panel2); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; font: inherit; cursor: pointer; text-decoration: none; }
+  button:hover, select:hover, .btn:hover { border-color: #4a4a66; }
+  button.primary { background: #2b6b3a; border-color: #3c8a4e; }
+  button.primary:hover { background: #317a42; }
+  .spacer { flex: 1; }
+  main { flex: 1; display: flex; min-height: 0; }
+  #edwrap { flex: 1; display: flex; min-width: 0; position: relative; background: var(--bg); }
+  #gutter { width: 46px; padding: 10px 6px 10px 0; text-align: right; color: var(--com); font: 13px/19px var(--mono); overflow: hidden; user-select: none; background: var(--panel); border-right: 1px solid var(--line); white-space: pre; }
+  #gutter .bad { color: #fff; background: #a02a3a; border-radius: 3px; }
+  #edarea { position: relative; flex: 1; min-width: 0; }
+  #hl, #src { position: absolute; inset: 0; margin: 0; padding: 10px 12px; font: 13px/19px var(--mono); tab-size: 2; white-space: pre; overflow: auto; border: 0; letter-spacing: 0; }
+  #hl { pointer-events: none; color: var(--fg); overflow: hidden; }
+  #src { background: transparent; color: transparent; caret-color: var(--accent); resize: none; outline: none; }
+  #src::selection { background: rgba(124,199,255,0.25); color: transparent; }
+  .t-kw { color: var(--kw); font-weight: 600; } .t-str { color: var(--str); } .t-num { color: var(--num); }
+  .t-com { color: var(--com); font-style: italic; } .t-fn { color: var(--fn); } .t-const { color: var(--const); } .t-std { color: var(--std); }
+  aside { width: 680px; max-width: 55%; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: var(--panel); min-height: 0; }
+  #screenbox { padding: 10px; display: flex; justify-content: center; background: #000; max-height: 60vh; }
+  #screenbox canvas { max-height: calc(60vh - 20px); object-fit: contain; }
+  #screen { width: 640px; max-width: 100%; aspect-ratio: 4/3; image-rendering: pixelated; background: #000; display: block; }
+  #status { display: flex; gap: 14px; padding: 6px 12px; font: 12px var(--mono); color: var(--dim); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  #status b { color: var(--fg); font-weight: 500; }
+  #tabs { display: flex; border-bottom: 1px solid var(--line); }
+  #tabs button { border: 0; border-radius: 0; background: transparent; color: var(--dim); padding: 8px 14px; border-bottom: 2px solid transparent; }
+  #tabs button.on { color: var(--fg); border-bottom-color: var(--accent); }
+  .pane { flex: 1; overflow: auto; padding: 10px 12px; min-height: 0; display: none; }
+  .pane.on { display: block; }
+  #console { font: 12px/1.5 var(--mono); white-space: pre-wrap; }
+  #console .err { color: var(--red); }
+  #console .ok { color: #8fdc8f; }
+  #console .dim { color: var(--dim); }
+  #docs h3 { margin: 16px 0 6px; color: var(--accent); font-size: 13px; text-transform: uppercase; letter-spacing: 1px; }
+  #docs table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  #docs td { padding: 3px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  #docs td:first-child { font-family: var(--mono); color: var(--fn); white-space: nowrap; }
+  #docs code, #docs pre { font-family: var(--mono); font-size: 12px; }
+  #docs pre { background: var(--bg); padding: 8px; border-radius: 6px; overflow: auto; }
+  .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+  .chip { font: 11px var(--mono); padding: 2px 6px; border-radius: 4px; background: var(--bg); }
+  .imgbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+  .dim { color: var(--dim); font-size: 12px; }
+  .imgrow { display: flex; gap: 10px; align-items: center; padding: 6px; border-bottom: 1px solid var(--line); }
+  .imgrow canvas { image-rendering: pixelated; background: repeating-conic-gradient(#333 0% 25%, #222 0% 50%) 0 0 / 12px 12px; max-width: 160px; max-height: 80px; }
+  .imgrow code { font-family: var(--mono); color: var(--fn); }
+  .imgrow .grow { flex: 1; }
+  .hint { background: var(--bg); padding: 8px; border-radius: 6px; font: 12px var(--mono); color: var(--dim); }
+  .sw { display: inline-block; width: 22px; height: 16px; border-radius: 2px; margin: 1px; font: 9px var(--mono); color: #000; text-align: center; line-height: 16px; }
+  @media (max-width: 900px) {
+    main { flex-direction: column-reverse; }
+    aside { width: auto; max-width: none; max-height: 55%; border-left: 0; border-bottom: 1px solid var(--line); }
+    #edwrap { min-height: 45vh; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <span class="logo">RETURN64</span>
+  <select id="examples"><option value="">Examples…</option></select>
+  <button id="bNew" title="New program">New</button>
+  <label class="btn" title="Open .lua source code or a .r64 ROM (recovers code and images)">Open<input type="file" id="fOpen" accept=".lua,.txt,.r64" hidden></label>
+  <button id="bSave" title="Download the source code">Save .lua</button>
+  <span class="spacer"></span>
+  <button id="bRun" class="primary" title="Ctrl+Enter">▶ Run</button>
+  <button id="bStop" title="Stop">■</button>
+  <button id="bRom" title="Compile and download the cartridge">💾 ROM .r64</button>
+  <button id="bPlayer" title="Open in the player (with touch controls)">📱 Player</button>
+</header>
+<main>
+  <div id="edwrap">
+    <div id="gutter">1</div>
+    <div id="edarea">
+      <pre id="hl" aria-hidden="true"></pre>
+      <textarea id="src" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off"></textarea>
+    </div>
+  </div>
+  <aside>
+    <div id="screenbox"><canvas id="screen" width="640" height="480" tabindex="0"></canvas></div>
+    <div id="status"><span>state <b id="sState">stopped</b></span><span>fps <b id="sFps">-</b></span><span>tris <b id="sTris">-</b></span><span>rom <b id="sRom">-</b></span></div>
+    <div id="tabs"><button data-p="console" class="on">Console</button><button data-p="images">Images <span id="nImg"></span></button><button data-p="docs">Reference</button></div>
+    <div id="console" class="pane on"></div>
+    <div id="images" class="pane">
+      <div class="imgbar">
+        <label class="btn">＋ Add PNG or GLB<input type="file" id="fImg" accept="image/png,image/*,.glb" multiple hidden></label>
+        <span class="dim">Images and 3D models (.glb) are converted to the 64-color palette and travel inside the ROM.</span>
+      </div>
+      <div id="imgList"></div>
+      <div id="modList"></div>
+      <pre class="hint">local h = image("hero")    -- hero.png
+grid(h, 16, 16)            -- 16x16 sprite sheet
+tile(h, 1, x, y, 3)        -- cell 1, scale 3
+local car = glModel("car", {height = 1.3})   -- car.glb (with its texture)
+glMesh(car)
+blit("background", 0, 0)   -- whole image
+sspr(h, 0, 0, 16, 16, x, y, 64, 64)   -- stretched region
+glTile(h, 2, x, y, z, 1.5) -- 3D billboard</pre>
+    </div>
+    <div id="docs" class="pane"></div>
+  </aside>
+</main>
+<script src="../src/api.js"></script>
+<script src="../src/parser.js"></script>
+<script src="../src/runtime.js"></script>
+<script src="../src/compiler.js"></script>
+<script src="../src/r64vm.js"></script>
+<script src="../src/rom.js"></script>
+<script src="../src/model.js"></script>
+<script src="../src/font.js"></script>
+<script src="../src/gpu.js"></script>
+<script src="../src/io.js"></script>
+<script src="../src/machine.js"></script>
+<script src="examples.js"></script>
+<script src="ide.js"></script>
+</body>
+</html>

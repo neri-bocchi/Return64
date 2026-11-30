@@ -1,0 +1,770 @@
+/* Return64 Native - virtual GPU: framebuffer, 2D, sprites, z-buffered triangles, textures and fog.
+ * It is the same rasterizer as the web version, ported to C. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "gpu.h"
+
+#define NEAR 0.05f
+
+static inline uint32_t pack(int r, int g, int b) { return 0xff000000u | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r; }
+static inline uint32_t col(const Gpu *g, int c) { return g->pal32[c & 63]; }
+
+/* ================= 3x5 font ================= */
+static int32_t FONT[128];
+static void font_init(void) {
+  static const char *G[][2] = {
+    {" ", "00000"}, {"!", "22202"}, {"\"", "55000"}, {"#", "57575"}, {"$", "36236"}, {"%", "51245"},
+    {"&", "25253"}, {"'", "22000"}, {"(", "12221"}, {")", "42224"}, {"*", "05250"}, {"+", "02720"},
+    {",", "00024"}, {"-", "00700"}, {".", "00002"}, {"/", "11244"}, {":", "02020"}, {";", "02024"},
+    {"<", "12421"}, {"=", "07070"}, {">", "42124"}, {"?", "71302"}, {"@", "25743"}, {"[", "64446"},
+    {"\\", "44211"}, {"]", "31113"}, {"^", "25000"}, {"_", "00007"}, {"`", "42000"}, {"{", "32623"},
+    {"|", "22222"}, {"}", "62326"}, {"~", "00360"},
+    {"0", "75557"}, {"1", "26227"}, {"2", "71747"}, {"3", "71317"}, {"4", "55711"},
+    {"5", "74717"}, {"6", "74757"}, {"7", "71122"}, {"8", "75757"}, {"9", "75717"},
+    {"A", "25755"}, {"B", "65656"}, {"C", "34443"}, {"D", "65556"}, {"E", "74647"}, {"F", "74644"}, {"G", "34553"},
+    {"H", "55755"}, {"I", "72227"}, {"J", "11152"}, {"K", "55655"}, {"L", "44447"}, {"M", "57755"}, {"N", "65555"},
+    {"O", "25552"}, {"P", "65644"}, {"Q", "25563"}, {"R", "65655"}, {"S", "34216"}, {"T", "72222"}, {"U", "55557"},
+    {"V", "55522"}, {"W", "55775"}, {"X", "55255"}, {"Y", "55222"}, {"Z", "71247"},
+  };
+  for (int i = 0; i < 128; i++) FONT[i] = -1;
+  for (size_t i = 0; i < sizeof G / sizeof G[0]; i++) {
+    int bits = 0;
+    for (int r = 0; r < 5; r++) bits = (bits << 3) | (G[i][1][r] - '0');
+    FONT[(unsigned char)G[i][0][0]] = bits;
+  }
+  for (int c = 'a'; c <= 'z'; c++) FONT[c] = FONT[c - 32];
+}
+
+/* ================= primitive meshes with UV ================= */
+typedef struct { float p[5]; } V;          /* x y z u v */
+typedef struct { V v[3]; } Tri;
+typedef struct { Tri *t; int n, cap; } TriList;
+static void tl_add(TriList *l, V a, V b, V c) {
+  if (l->n >= l->cap) { l->cap = l->cap ? l->cap * 2 : 64; l->t = realloc(l->t, sizeof(Tri) * l->cap); }
+  l->t[l->n].v[0] = a; l->t[l->n].v[1] = b; l->t[l->n].v[2] = c; l->n++;
+}
+static void tl_quad(TriList *l, V a, V b, V c, V d) { tl_add(l, a, b, c); tl_add(l, a, c, d); }
+static V mkv(float x, float y, float z, float u, float v) { V r = {{x, y, z, u, v}}; return r; }
+static void normal(const Tri *t, float *n) {
+  float ux = t->v[1].p[0] - t->v[0].p[0], uy = t->v[1].p[1] - t->v[0].p[1], uz = t->v[1].p[2] - t->v[0].p[2];
+  float vx = t->v[2].p[0] - t->v[0].p[0], vy = t->v[2].p[1] - t->v[0].p[1], vz = t->v[2].p[2] - t->v[0].p[2];
+  n[0] = uy * vz - uz * vy; n[1] = uz * vx - ux * vz; n[2] = ux * vy - uy * vx;
+}
+/* outward normal (convex solids centered on the origin) */
+static void convex(TriList *l) {
+  int k = 0;
+  for (int i = 0; i < l->n; i++) {
+    Tri t = l->t[i];
+    float n[3]; normal(&t, n);
+    if (n[0] * n[0] + n[1] * n[1] + n[2] * n[2] < 1e-12f) continue;
+    float cx = t.v[0].p[0] + t.v[1].p[0] + t.v[2].p[0], cy = t.v[0].p[1] + t.v[1].p[1] + t.v[2].p[1], cz = t.v[0].p[2] + t.v[1].p[2] + t.v[2].p[2];
+    if (n[0] * cx + n[1] * cy + n[2] * cz < 0) { V tmp = t.v[1]; t.v[1] = t.v[2]; t.v[2] = tmp; }
+    l->t[k++] = t;
+  }
+  l->n = k;
+}
+static void box_uv(TriList *l) {
+  for (int i = 0; i < l->n; i++) {
+    float n[3]; normal(&l->t[i], n);
+    float ax = fabsf(n[0]), ay = fabsf(n[1]), az = fabsf(n[2]);
+    for (int k = 0; k < 3; k++) {
+      float *p = l->t[i].v[k].p;
+      if (ay >= ax && ay >= az) { p[3] = p[0] + 0.5f; p[4] = n[1] > 0 ? p[2] + 0.5f : 0.5f - p[2]; }
+      else if (ax >= az) { p[3] = n[0] > 0 ? p[2] + 0.5f : 0.5f - p[2]; p[4] = 0.5f - p[1]; }
+      else { p[3] = n[2] > 0 ? 0.5f - p[0] : p[0] + 0.5f; p[4] = 0.5f - p[1]; }
+    }
+  }
+}
+static Mesh to_mesh(TriList *l) {
+  Mesh m; m.n = l->n;
+  m.t = malloc(sizeof(float) * 9 * l->n); m.uv = malloc(sizeof(float) * 6 * l->n);
+  for (int i = 0; i < l->n; i++) for (int k = 0; k < 3; k++) {
+    for (int j = 0; j < 3; j++) m.t[i * 9 + k * 3 + j] = l->t[i].v[k].p[j];
+    m.uv[i * 6 + k * 2] = l->t[i].v[k].p[3]; m.uv[i * 6 + k * 2 + 1] = l->t[i].v[k].p[4];
+  }
+  free(l->t);
+  return m;
+}
+static void make_prims(Gpu *g) {
+  const float h = 0.5f;
+  #define P(x, y, z) mkv((x) * h, (y) * h, (z) * h, 0, 0)
+  TriList cube = {0};
+  tl_quad(&cube, P(-1, -1, 1), P(1, -1, 1), P(1, 1, 1), P(-1, 1, 1));
+  tl_quad(&cube, P(-1, -1, -1), P(-1, 1, -1), P(1, 1, -1), P(1, -1, -1));
+  tl_quad(&cube, P(1, -1, -1), P(1, 1, -1), P(1, 1, 1), P(1, -1, 1));
+  tl_quad(&cube, P(-1, -1, -1), P(-1, -1, 1), P(-1, 1, 1), P(-1, 1, -1));
+  tl_quad(&cube, P(-1, 1, -1), P(-1, 1, 1), P(1, 1, 1), P(1, 1, -1));
+  tl_quad(&cube, P(-1, -1, -1), P(1, -1, -1), P(1, -1, 1), P(-1, -1, 1));
+  convex(&cube); box_uv(&cube);
+  g->prims[PRIM_CUBE] = to_mesh(&cube);
+
+  TriList pyr = {0};
+  V B[4] = {P(-1, -1, -1), P(1, -1, -1), P(1, -1, 1), P(-1, -1, 1)};
+  for (int i = 0; i < 4; i++) tl_add(&pyr, B[i], B[(i + 1) % 4], mkv(0, h, 0, 0.5f, 0));
+  tl_quad(&pyr, B[0], B[1], B[2], B[3]);
+  convex(&pyr);
+  for (int i = 0; i < pyr.n; i++) {
+    float n[3]; normal(&pyr.t[i], n);
+    for (int k = 0; k < 3; k++) {
+      float *p = pyr.t[i].v[k].p;
+      if (n[1] < -0.5f * sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])) { p[3] = p[0] + 0.5f; p[4] = 0.5f - p[2]; continue; }
+      if (p[1] > 0.4f) { p[3] = 0.5f; p[4] = 0; continue; }
+      p[3] = fabsf(n[0]) > fabsf(n[2]) ? (n[0] > 0 ? p[2] + 0.5f : 0.5f - p[2]) : (n[2] > 0 ? 0.5f - p[0] : p[0] + 0.5f);
+      p[4] = 1;
+    }
+  }
+  g->prims[PRIM_PYRAMID] = to_mesh(&pyr);
+
+  TriList sph = {0};
+  const int RINGS = 6, SEGS = 10;
+  for (int r = 0; r < RINGS; r++) for (int s = 0; s < SEGS; s++) {
+    V q[4]; int rr[4] = {r, r, r + 1, r + 1}, ss[4] = {s, s + 1, s + 1, s};
+    for (int k = 0; k < 4; k++) {
+      float th = (float)M_PI * rr[k] / RINGS, ph = 2 * (float)M_PI * ss[k] / SEGS;
+      q[k] = mkv(h * sinf(th) * cosf(ph), h * cosf(th), h * sinf(th) * sinf(ph), 1 - (float)ss[k] / SEGS, (float)rr[k] / RINGS);
+    }
+    if (r == 0) tl_add(&sph, q[0], q[2], q[3]);
+    else if (r == RINGS - 1) tl_add(&sph, q[0], q[1], q[2]);
+    else tl_quad(&sph, q[0], q[1], q[2], q[3]);
+  }
+  convex(&sph);
+  g->prims[PRIM_SPHERE] = to_mesh(&sph);
+
+  TriList cyl = {0};
+  const int CS = 12;
+  for (int s = 0; s < CS; s++) {
+    float a0 = 2 * (float)M_PI * s / CS, a1 = 2 * (float)M_PI * (s + 1) / CS;
+    float u0 = 1 - (float)s / CS, u1 = 1 - (float)(s + 1) / CS;
+    float x0 = h * cosf(a0), z0 = h * sinf(a0), x1 = h * cosf(a1), z1 = h * sinf(a1);
+    tl_quad(&cyl, mkv(x0, -h, z0, u0, 1), mkv(x1, -h, z1, u1, 1), mkv(x1, h, z1, u1, 0), mkv(x0, h, z0, u0, 0));
+    tl_add(&cyl, mkv(0, h, 0, 0.5f, 0.5f), mkv(x0, h, z0, x0 + 0.5f, z0 + 0.5f), mkv(x1, h, z1, x1 + 0.5f, z1 + 0.5f));
+    tl_add(&cyl, mkv(0, -h, 0, 0.5f, 0.5f), mkv(x1, -h, z1, x1 + 0.5f, 0.5f - z1), mkv(x0, -h, z0, x0 + 0.5f, 0.5f - z0));
+  }
+  convex(&cyl);
+  g->prims[PRIM_CYL] = to_mesh(&cyl);
+
+  TriList pl = {0};   /* plane: normal +Y, single-sided */
+  tl_add(&pl, mkv(-h, 0, -h, 0, 0), mkv(-h, 0, h, 0, 1), mkv(h, 0, h, 1, 1));
+  tl_add(&pl, mkv(-h, 0, -h, 0, 0), mkv(h, 0, h, 1, 1), mkv(h, 0, -h, 1, 0));
+  g->prims[PRIM_PLANE] = to_mesh(&pl);
+  #undef P
+}
+
+/* ================= state ================= */
+void gpu_init(Gpu *g, int w, int h) {
+  memset(g, 0, sizeof *g);
+  if (FONT[0] == 0 && FONT[65] == 0) font_init();
+  g->w = w; g->h = h;
+  g->fb = calloc((size_t)w * h, 4);
+  g->zb = calloc((size_t)w * h, sizeof(float));
+  for (int i = 0; i < 64; i++) {
+    int r, gg, b; pal_rgb(i, &r, &gg, &b);
+    g->pal[i * 3] = (uint8_t)r; g->pal[i * 3 + 1] = (uint8_t)gg; g->pal[i * 3 + 2] = (uint8_t)b;
+    g->pal32[i] = pack(r, gg, b);
+  }
+  make_prims(g);
+  for (int b = 0; b < GPU_BANDS; b++) { g->band_x0[b] = w; g->band_x1[b] = -1; }
+  gpu_reset(g);
+}
+void gpu_free(Gpu *g) {
+  free(g->fb); free(g->zb);
+  for (int i = 0; i < PRIM_COUNT; i++) { free(g->prims[i].t); free(g->prims[i].uv); }
+}
+void gpu_reset(Gpu *g) {
+  gpu_ident(g);
+  g->msp = 0; g->ambient = 0.35f; g->lighting = 1; g->culling = 1;
+  gpu_light(g, -0.5f, 1, -0.6f);
+  g->fog_on = 0;
+  gpu_fov(g, 60);
+  gpu_cam(g, 0, 2, -6, 0, 0, 0);
+  g->tex_on = 0;
+  for (int i = 0; i < g->nimages; i++) { g->images[i].cw = g->images[i].w; g->images[i].ch = g->images[i].h; }
+}
+void gpu_set_images(Gpu *g, const Image *imgs, int n) {
+  g->nimages = n;
+  for (int i = 0; i < n; i++) { g->images[i].w = g->images[i].cw = imgs[i].w; g->images[i].h = g->images[i].ch = imgs[i].h; g->images[i].px = imgs[i].px; }
+}
+int gpu_default_scale(const Gpu *g) { int k = (int)lroundf(g->h / 300.0f); return k < 1 ? 1 : k; }
+
+/* ================= 2D ================= */
+/* with a hardware renderer: records the area a 2D drawing touches, to upload and clear only that */
+static void dirty(Gpu *g, float xa, float ya, float xb, float yb) {
+  g->dirty2d = 1;
+  if (!g->hw) return;
+  if (!(xa <= xb)) { float t = xa; xa = xb; xb = t; }
+  if (!(ya <= yb)) { float t = ya; ya = yb; yb = t; }
+  if (!(xa >= 0)) xa = 0;
+  if (!(ya >= 0)) ya = 0;
+  if (!(xb <= g->w - 1)) xb = (float)(g->w - 1);
+  if (!(yb <= g->h - 1)) yb = (float)(g->h - 1);
+  if (!(xa <= xb && ya <= yb)) return;
+  int x0 = (int)floorf(xa), x1 = (int)ceilf(xb), b0 = gpu_band((int)floorf(ya)), b1 = gpu_band((int)ceilf(yb));
+  for (int b = b0; b <= b1; b++) {
+    if (x0 < g->band_x0[b]) g->band_x0[b] = x0;
+    if (x1 > g->band_x1[b]) g->band_x1[b] = x1;
+  }
+}
+void gpu_clear_dirty(Gpu *g) {
+  for (int b = 0; b < GPU_BANDS; b++) {
+    if (g->band_x1[b] >= g->band_x0[b]) {
+      int y0 = b * GPU_BAND, y1 = b == GPU_BANDS - 1 ? g->h : y0 + GPU_BAND, x0 = g->band_x0[b], n = g->band_x1[b] - x0 + 1;
+      if (y1 > g->h) y1 = g->h;
+      for (int y = y0; y < y1; y++) memset(g->fb + (size_t)y * g->w + x0, 0, (size_t)n * 4);
+    }
+    g->band_x0[b] = g->w; g->band_x1[b] = -1;
+  }
+  g->dirty2d = 0;
+}
+void gpu_cls(Gpu *g, int c) {
+  g->tris = 0;
+  if (g->hw) {
+    g->hw->cls(g, c);
+    gpu_clear_dirty(g);
+    return;
+  }
+  uint32_t v = col(g, c); size_t n = (size_t)g->w * g->h;
+  for (size_t i = 0; i < n; i++) g->fb[i] = v;
+  memset(g->zb, 0, n * sizeof(float));
+  g->tris = 0;
+}
+void gpu_pset(Gpu *g, float x, float y, int c) {
+  dirty(g, x, y, x, y);
+  int ix = (int)floorf(x), iy = (int)floorf(y);
+  if (ix >= 0 && iy >= 0 && ix < g->w && iy < g->h) g->fb[iy * g->w + ix] = col(g, c);
+}
+int gpu_pget(Gpu *g, float x, float y) {
+  int ix = (int)floorf(x), iy = (int)floorf(y);
+  if (ix < 0 || iy < 0 || ix >= g->w || iy >= g->h) return 0;
+  if (g->hw) { if (g->dirty2d) g->hw->flush2d(g); return g->hw->pget(g, ix, iy); }
+  uint32_t v = g->fb[iy * g->w + ix];
+  int r = v & 255, gg = (v >> 8) & 255, b = (v >> 16) & 255;
+  return ((r + 42) / 85 << 4) | ((gg + 42) / 85 << 2) | ((b + 42) / 85);
+}
+static void hspan(Gpu *g, int x0, int x1, int y, uint32_t c) {
+  if (y < 0 || y >= g->h) return;
+  if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
+  if (x0 < 0) x0 = 0;
+  if (x1 >= g->w) x1 = g->w - 1;
+  uint32_t *p = g->fb + y * g->w;
+  for (int x = x0; x <= x1; x++) p[x] = c;
+}
+void gpu_line(Gpu *g, float x0, float y0, float x1, float y1, int c) {
+  dirty(g, x0, y0, x1, y1);
+  float W = g->w - 0.001f, H = g->h - 0.001f, t0 = 0, t1 = 1, dx = x1 - x0, dy = y1 - y0;
+  float P[4] = {-dx, dx, -dy, dy}, Q[4] = {x0, W - x0, y0, H - y0};
+  for (int i = 0; i < 4; i++) {
+    if (P[i] == 0) { if (Q[i] < 0) return; continue; }
+    float r = Q[i] / P[i];
+    if (P[i] < 0) { if (r > t1) return; if (r > t0) t0 = r; } else { if (r < t0) return; if (r < t1) t1 = r; }
+  }
+  int ax = (int)floorf(x0 + dx * t0), ay = (int)floorf(y0 + dy * t0), bx = (int)floorf(x0 + dx * t1), by = (int)floorf(y0 + dy * t1);
+  uint32_t cc = col(g, c);
+  int sx = ax < bx ? 1 : -1, sy = ay < by ? 1 : -1, ddx = abs(bx - ax), ddy = -abs(by - ay), err = ddx + ddy;
+  for (int guard = 0; guard < 4096; guard++) {
+    if (ax >= 0 && ay >= 0 && ax < g->w && ay < g->h) g->fb[ay * g->w + ax] = cc;
+    if (ax == bx && ay == by) break;
+    int e2 = 2 * err;
+    if (e2 >= ddy) { err += ddy; ax += sx; }
+    if (e2 <= ddx) { err += ddx; ay += sy; }
+  }
+}
+void gpu_rect(Gpu *g, float fx, float fy, float fw, float fh, int c, int fill) {
+  dirty(g, fx, fy, fx + fw, fy + fh);
+  int x = (int)floorf(fx), y = (int)floorf(fy), w = (int)floorf(fw), h = (int)floorf(fh);
+  if (w <= 0 || h <= 0) return;
+  uint32_t cc = col(g, c);
+  if (fill) { for (int yy = y; yy < y + h; yy++) hspan(g, x, x + w - 1, yy, cc); return; }
+  hspan(g, x, x + w - 1, y, cc); hspan(g, x, x + w - 1, y + h - 1, cc);
+  for (int yy = y + 1; yy < y + h - 1; yy++) {
+    if (yy < 0 || yy >= g->h) continue;
+    if (x >= 0 && x < g->w) g->fb[yy * g->w + x] = cc;
+    int xr = x + w - 1;
+    if (xr >= 0 && xr < g->w) g->fb[yy * g->w + xr] = cc;
+  }
+}
+void gpu_circ(Gpu *g, float fcx, float fcy, float fr, int c, int fill) {
+  dirty(g, fcx - fabsf(fr) - 1, fcy - fabsf(fr) - 1, fcx + fabsf(fr) + 1, fcy + fabsf(fr) + 1);
+  int cx = (int)floorf(fcx), cy = (int)floorf(fcy), r = (int)floorf(fabsf(fr));
+  if (r > 4096) r = 4096;
+  uint32_t cc = col(g, c);
+  int x = r, y = 0, d = 1 - r;
+  #define PL(px, py) do { int qx = (px), qy = (py); if (qx >= 0 && qy >= 0 && qx < g->w && qy < g->h) g->fb[qy * g->w + qx] = cc; } while (0)
+  while (x >= y) {
+    if (fill) { hspan(g, cx - x, cx + x, cy + y, cc); hspan(g, cx - x, cx + x, cy - y, cc); hspan(g, cx - y, cx + y, cy + x, cc); hspan(g, cx - y, cx + y, cy - x, cc); }
+    else { PL(cx + x, cy + y); PL(cx - x, cy + y); PL(cx + x, cy - y); PL(cx - x, cy - y); PL(cx + y, cy + x); PL(cx - y, cy + x); PL(cx + y, cy - x); PL(cx - y, cy - x); }
+    y++;
+    if (d < 0) d += 2 * y + 1; else { x--; d += 2 * (y - x) + 1; }
+  }
+  #undef PL
+}
+
+/* ================= rasterizers ================= */
+static void raster(Gpu *g, float x0, float y0, float w0, float x1, float y1, float w1, float x2, float y2, float w2, uint32_t c, int noz) {
+  float t;
+  #define SW3(a, b) do { t = a; a = b; b = t; } while (0)
+  if (y1 < y0) { SW3(x0, x1); SW3(y0, y1); SW3(w0, w1); }
+  if (y2 < y0) { SW3(x0, x2); SW3(y0, y2); SW3(w0, w2); }
+  if (y2 < y1) { SW3(x1, x2); SW3(y1, y2); SW3(w1, w2); }
+  const int W = g->w, H = g->h;
+  if (y2 < 0 || y0 >= H) return;
+  float dy02 = y2 - y0;
+  if (!(dy02 > 0)) return;
+  int ys = (int)ceilf(y0 - 0.5f), ye = (int)ceilf(y2 - 0.5f);
+  if (ys < 0) ys = 0;
+  if (ye > H) ye = H;
+  float dy01 = y1 - y0, dy12 = y2 - y1;
+  for (int y = ys; y < ye; y++) {
+    float yc = y + 0.5f, ta = (yc - y0) / dy02;
+    float xa = x0 + (x2 - x0) * ta, wa = w0 + (w2 - w0) * ta, xb, wb;
+    if (yc < y1) { float s = dy01 > 0 ? (yc - y0) / dy01 : 0; xb = x0 + (x1 - x0) * s; wb = w0 + (w1 - w0) * s; }
+    else { float s = dy12 > 0 ? (yc - y1) / dy12 : 1; xb = x1 + (x2 - x1) * s; wb = w1 + (w2 - w1) * s; }
+    if (xa > xb) { SW3(xa, xb); SW3(wa, wb); }
+    int xs = (int)ceilf(xa - 0.5f), xe = (int)ceilf(xb - 0.5f);
+    if (xs < 0) xs = 0;
+    if (xe > W) xe = W;
+    if (xs >= xe) continue;
+    uint32_t *fb = g->fb + y * W; float *zb = g->zb + y * W;
+    if (noz) { for (int x = xs; x < xe; x++) fb[x] = c; continue; }
+    float span = xb - xa, dw = span > 0 ? (wb - wa) / span : 0, w = wa + (xs + 0.5f - xa) * dw;
+    for (int x = xs; x < xe; x++, w += dw) if (w > zb[x]) { zb[x] = w; fb[x] = c; }
+  }
+}
+
+/* Textured: each vertex x, y, w (=1/z), u*w, v*w. Perspective-correct every 16 pixels. */
+static void raster_tex(Gpu *g, float x0, float y0, float w0, float s0, float t0, float x1, float y1, float w1, float s1, float t1,
+                       float x2, float y2, float w2, float s2, float t2) {
+  float t;
+  if (y1 < y0) { SW3(x0, x1); SW3(y0, y1); SW3(w0, w1); SW3(s0, s1); SW3(t0, t1); }
+  if (y2 < y0) { SW3(x0, x2); SW3(y0, y2); SW3(w0, w2); SW3(s0, s2); SW3(t0, t2); }
+  if (y2 < y1) { SW3(x1, x2); SW3(y1, y2); SW3(w1, w2); SW3(s1, s2); SW3(t1, t2); }
+  const int W = g->w, H = g->h;
+  if (y2 < 0 || y0 >= H) return;
+  float dy02 = y2 - y0;
+  if (!(dy02 > 0)) return;
+  const GpuImage *im = g->tex;
+  const uint8_t *px = im->px;
+  const int iw = im->w, rx = g->trx, ry = g->try_, rw = g->trw, rh = g->trh, pow2 = g->tpow2, mw = rw - 1, mh = rh - 1;
+  const uint32_t *tbl = g->textable;
+  int ys = (int)ceilf(y0 - 0.5f), ye = (int)ceilf(y2 - 0.5f);
+  if (ys < 0) ys = 0;
+  if (ye > H) ye = H;
+  float dy01 = y1 - y0, dy12 = y2 - y1;
+  for (int y = ys; y < ye; y++) {
+    float yc = y + 0.5f, ta = (yc - y0) / dy02;
+    float xa = x0 + (x2 - x0) * ta, wa = w0 + (w2 - w0) * ta, sa = s0 + (s2 - s0) * ta, qa = t0 + (t2 - t0) * ta, xb, wb, sb, qb;
+    if (yc < y1) { float k = dy01 > 0 ? (yc - y0) / dy01 : 0; xb = x0 + (x1 - x0) * k; wb = w0 + (w1 - w0) * k; sb = s0 + (s1 - s0) * k; qb = t0 + (t1 - t0) * k; }
+    else { float k = dy12 > 0 ? (yc - y1) / dy12 : 1; xb = x1 + (x2 - x1) * k; wb = w1 + (w2 - w1) * k; sb = s1 + (s2 - s1) * k; qb = t1 + (t2 - t1) * k; }
+    if (xa > xb) { SW3(xa, xb); SW3(wa, wb); SW3(sa, sb); SW3(qa, qb); }
+    int xs = (int)ceilf(xa - 0.5f), xe = (int)ceilf(xb - 0.5f);
+    if (xs < 0) xs = 0;
+    if (xe > W) xe = W;
+    if (xs >= xe) continue;
+    float span = xb - xa, inv = span > 0 ? 1 / span : 0;
+    float dw = (wb - wa) * inv, ds = (sb - sa) * inv, dq = (qb - qa) * inv, off = xs + 0.5f - xa;
+    float w = wa + off * dw, ss = sa + off * ds, tt = qa + off * dq;
+    uint32_t *fb = g->fb + y * W; float *zb = g->zb + y * W;
+    float u0 = ss / w, v0 = tt / w;
+    for (int x = xs; x < xe;) {
+      int n = xe - x < 16 ? xe - x : 16;
+      float w1n = w + dw * n, s1n = ss + ds * n, t1n = tt + dq * n, u1 = s1n / w1n, v1 = t1n / w1n;
+      float du = (u1 - u0) / n, dv = (v1 - v0) / n, u = u0, v = v0, ww = w;
+      for (int e = x + n; x < e; x++, u += du, v += dv, ww += dw) {
+        if (ww > zb[x]) {
+          int tu = (int)floorf(u), tv = (int)floorf(v);
+          if (pow2) { tu &= mw; tv &= mh; } else { tu %= rw; if (tu < 0) tu += rw; tv %= rh; if (tv < 0) tv += rh; }
+          uint8_t c = px[(ry + tv) * iw + rx + tu];
+          if (c != TRANSPARENT) { zb[x] = ww; fb[x] = tbl[c & 63]; }
+        }
+      }
+      w = w1n; ss = s1n; tt = t1n; u0 = u1; v0 = v1;
+    }
+  }
+}
+#undef SW3
+
+void gpu_tri2d(Gpu *g, float x0, float y0, float x1, float y1, float x2, float y2, int c) {
+  dirty(g, fminf(x0, fminf(x1, x2)), fminf(y0, fminf(y1, y2)), fmaxf(x0, fmaxf(x1, x2)), fmaxf(y0, fmaxf(y1, y2)));
+  raster(g, x0, y0, INFINITY, x1, y1, INFINITY, x2, y2, INFINITY, col(g, c), 1);
+}
+
+/* next character of a UTF-8 text (invalid bytes count as '?') */
+static uint32_t utf8_next(const char **ps) {
+  const unsigned char *s = (const unsigned char *)*ps;
+  uint32_t c = s[0];
+  int n = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : -1;
+  if (n < 0) { *ps += 1; return '?'; }
+  if (n == 0) { *ps += 1; return c; }
+  c &= 0x3F >> n;
+  for (int i = 1; i <= n; i++) {
+    if ((s[i] & 0xC0) != 0x80) { *ps += i; return '?'; }
+    c = (c << 6) | (s[i] & 0x3F);
+  }
+  *ps += n + 1;
+  return c;
+}
+
+int gpu_font(Gpu *g, int id, int cw, int ch, int first, int gap, int mono, char *err) {
+  if (id <= 0) { g->font_id = 0; return 0; }
+  const GpuImage *im = gpu_img(g, id, err);
+  if (!im) return -1;
+  if (cw < 1 || ch < 1 || cw > 64 || ch > 64 || cw > im->w || ch > im->h) {
+    snprintf(err, 160, "font: each letter must be between 1x1 and 64x64 and fit in the image (%dx%d)", im->w, im->h);
+    return -1;
+  }
+  if (first < 0 || first > 255) { snprintf(err, 160, "font: the first character must be from 0 to 255"); return -1; }
+  int cols = im->w / cw, n = cols * (im->h / ch);
+  if (n > 256 - first) n = 256 - first;
+  for (int i = 0; i < n; i++) {          /* real width of each letter: up to its last painted column */
+    int ox = (i % cols) * cw, oy = (i / cols) * ch, w = 0;
+    for (int y = 0; y < ch; y++)
+      for (int x = cw - 1; x >= w; x--)
+        if (im->px[(oy + y) * im->w + ox + x] != TRANSPARENT) { w = x + 1; break; }
+    g->font_w[i] = (uint8_t)w;
+  }
+  g->font_id = id; g->font_cw = cw; g->font_ch = ch; g->font_first = first;
+  g->font_gap = gap < 0 ? 0 : gap > 16 ? 16 : gap; g->font_mono = mono; g->font_n = n;
+  return 0;
+}
+
+/* letter of a custom font: returns how much it advances */
+static int font_glyph(Gpu *g, uint32_t cp, int x, int y, int c, int sc) {
+  const GpuImage *im = &g->images[g->font_id - 1];
+  int i = (int)cp - g->font_first;
+  if (i < 0 || i >= g->font_n || (!g->font_w[i] && cp != ' ')) {   /* not in the sheet: '?' or nothing */
+    i = '?' - g->font_first;
+    if (i < 0 || i >= g->font_n || !g->font_w[i]) return (g->font_cw + g->font_gap) * sc;
+  }
+  int cw = g->font_cw, ch = g->font_ch, cols = im->w / cw, ox = (i % cols) * cw, oy = (i / cols) * ch;
+  int adv = g->font_mono || cp == ' ' ? cw : g->font_w[i];
+  if (cp == ' ' && !g->font_mono && !g->font_w[i]) adv = (cw + 1) / 2;
+  if (x < g->w && y < g->h && x + cw * sc > 0 && y + ch * sc > 0)
+    for (int py = 0; py < ch * sc; py++) {
+      int yy = y + py;
+      if (yy < 0 || yy >= g->h) continue;
+      const uint8_t *row = im->px + (oy + py / sc) * im->w + ox;
+      for (int px = 0; px < cw * sc; px++) {
+        uint8_t v = row[px / sc];
+        int xx = x + px;
+        if (v == TRANSPARENT || xx < 0 || xx >= g->w) continue;
+        g->fb[yy * g->w + xx] = c >= 0 ? col(g, c) : g->pal32[v & 63];
+      }
+    }
+  return (adv + g->font_gap) * sc;
+}
+
+int gpu_text(Gpu *g, const char *s, float fx, float fy, int c, int scale) {
+  int custom = g->font_id > 0 && g->font_id <= g->nimages;
+  int sc = scale <= 0 ? (custom ? 1 : gpu_default_scale(g)) : scale > 16 ? 16 : scale;
+  int x = (int)floorf(fx), y = (int)floorf(fy), cx = x, maxw = 0;
+  int line = custom ? (g->font_ch + g->font_gap) * sc : 6 * sc;
+  uint32_t cc = col(g, c < 0 ? 63 : c);
+  while (*s) {
+    uint32_t cp = utf8_next(&s);
+    if (cp == '\n') { if (cx - x > maxw) maxw = cx - x; cx = x; y += line; continue; }
+    if (custom) { cx += font_glyph(g, cp, cx, y, c, sc); continue; }
+    int bits = cp < 128 ? FONT[cp] : -1;
+    if (bits < 0) bits = FONT['?'];
+    if (bits && cx > -4 * sc && cx < g->w && y > -6 * sc && y < g->h) {
+      for (int r = 0; r < 5 * sc; r++) {
+        int py = y + r;
+        if (py < 0 || py >= g->h) continue;
+        int row = (bits >> ((4 - r / sc) * 3)) & 7;
+        if (!row) continue;
+        for (int k = 0; k < 3 * sc; k++) if (row & (4 >> (k / sc))) { int qx = cx + k; if (qx >= 0 && qx < g->w) g->fb[py * g->w + qx] = cc; }
+      }
+    }
+    cx += 4 * sc;
+  }
+  dirty(g, fx - sc, fy, (float)(x + (cx - x > maxw ? cx - x : maxw) + 4 * sc), (float)(y + line));
+  return cx - x > maxw ? cx - x : maxw;
+}
+
+/* ================= images ================= */
+const GpuImage *gpu_img(Gpu *g, int id, char *err) {
+  if (id < 1 || id > g->nimages) { snprintf(err, 160, "no such image: %d (the cartridge has %d)", id, g->nimages); return NULL; }
+  return &g->images[id - 1];
+}
+int gpu_grid(Gpu *g, int id, int cw, int ch, char *err) {
+  const GpuImage *ci = gpu_img(g, id, err); if (!ci) return -1;
+  GpuImage *im = &g->images[id - 1];
+  if (ch <= 0) ch = cw;
+  if (cw < 1 || ch < 1 || cw > im->w || ch > im->h) { snprintf(err, 160, "grid: %dx%d cells do not fit in image %d (%dx%d)", cw, ch, id, im->w, im->h); return -1; }
+  im->cw = cw; im->ch = ch;
+  return 0;
+}
+static int cell(const GpuImage *im, int n, int *sx, int *sy, char *err) {
+  int cols = im->w / im->cw, rows = im->h / im->ch, i = n - 1;
+  if (i < 0 || i >= cols * rows) { snprintf(err, 160, "cell %d out of range (the image has %d)", n, cols * rows); return -1; }
+  *sx = (i % cols) * im->cw; *sy = (i / cols) * im->ch;
+  return 0;
+}
+void gpu_draw_region(Gpu *g, const GpuImage *im, int sx, int sy, int sw, int sh, float fdx, float fdy, float fdw, float fdh, int flip) {
+  dirty(g, fdx, fdy, fdx + fabsf(fdw) + 1, fdy + fabsf(fdh) + 1);
+  int dx = (int)floorf(fdx), dy = (int)floorf(fdy), dw = (int)lroundf(fdw), dh = (int)lroundf(fdh);
+  if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || dw > 8192 || dh > 8192) return;
+  int x0 = dx < 0 ? 0 : dx, x1 = dx + dw > g->w ? g->w : dx + dw, y0 = dy < 0 ? 0 : dy, y1 = dy + dh > g->h ? g->h : dy + dh;
+  if (x0 >= x1 || y0 >= y1) return;
+  int cols[8192];
+  for (int x = x0; x < x1; x++) {
+    int u = (int)((long)(x - dx) * sw / dw);
+    if (flip) u = sw - 1 - u;
+    u += sx;
+    cols[x - x0] = u >= 0 && u < im->w ? u : -1;
+  }
+  for (int y = y0; y < y1; y++) {
+    int v = sy + (int)((long)(y - dy) * sh / dh);
+    if (v < 0 || v >= im->h) continue;
+    const uint8_t *row = im->px + v * im->w;
+    uint32_t *o = g->fb + y * g->w;
+    for (int x = x0; x < x1; x++) { int u = cols[x - x0]; if (u < 0) continue; uint8_t c = row[u]; if (c != TRANSPARENT) o[x] = g->pal32[c & 63]; }
+  }
+}
+int gpu_blit(Gpu *g, int id, float x, float y, int scale, int flip, char *err) {
+  const GpuImage *im = gpu_img(g, id, err); if (!im) return -1;
+  int sc = scale < 1 ? 1 : scale > 16 ? 16 : scale;
+  gpu_draw_region(g, im, 0, 0, im->w, im->h, x, y, (float)im->w * sc, (float)im->h * sc, flip);
+  return 0;
+}
+int gpu_tile(Gpu *g, int id, int n, float x, float y, int scale, int flip, char *err) {
+  const GpuImage *im = gpu_img(g, id, err); if (!im) return -1;
+  int sx, sy; if (cell(im, n, &sx, &sy, err)) return -1;
+  int sc = scale < 1 ? 1 : scale > 16 ? 16 : scale;
+  gpu_draw_region(g, im, sx, sy, im->cw, im->ch, x, y, (float)im->cw * sc, (float)im->ch * sc, flip);
+  return 0;
+}
+int gpu_sspr(Gpu *g, int id, float sx, float sy, float sw, float sh, float x, float y, float dw, float dh, int flip, char *err) {
+  const GpuImage *im = gpu_img(g, id, err); if (!im) return -1;
+  gpu_draw_region(g, im, (int)sx, (int)sy, (int)sw, (int)sh, x, y, dw, dh, flip);
+  return 0;
+}
+
+/* ================= 3D ================= */
+void gpu_fov(Gpu *g, float deg) {
+  if (deg < 10) deg = 10;
+  if (deg > 150) deg = 150;
+  g->focal = (g->h / 2.0f) / tanf(deg * (float)M_PI / 360.0f);
+}
+void gpu_cam(Gpu *g, float ex, float ey, float ez, float tx, float ty, float tz) {
+  float fx = tx - ex, fy = ty - ey, fz = tz - ez, l = sqrtf(fx * fx + fy * fy + fz * fz);
+  if (l < 1e-9f) { fx = 0; fy = 0; fz = 1; l = 1; }
+  fx /= l; fy /= l; fz /= l;
+  float ux = 0, uy = 1, uz = 0;
+  if (fabsf(fy) > 0.999f) { uy = 0; uz = 1; }
+  float rx = uy * fz - uz * fy, ry = uz * fx - ux * fz, rz = ux * fy - uy * fx;
+  l = sqrtf(rx * rx + ry * ry + rz * rz); rx /= l; ry /= l; rz /= l;
+  g->ex = ex; g->ey = ey; g->ez = ez; g->rx = rx; g->ry = ry; g->rz = rz;
+  g->ux = fy * rz - fz * ry; g->uy = fz * rx - fx * rz; g->uz = fx * ry - fy * rx;
+  g->fx = fx; g->fy = fy; g->fz = fz;
+}
+void gpu_light(Gpu *g, float x, float y, float z) {
+  float l = sqrtf(x * x + y * y + z * z); if (l == 0) l = 1;
+  g->lx = x / l; g->ly = y / l; g->lz = z / l;
+}
+void gpu_fog(Gpu *g, float n, float f, int c) {
+  if (c < 0) { g->fog_on = 0; return; }
+  g->fog_on = 1; g->fog_near = n; g->fog_far = f > n + 0.001f ? f : n + 0.001f;
+  g->fog_r = g->pal[(c & 63) * 3]; g->fog_g = g->pal[(c & 63) * 3 + 1]; g->fog_b = g->pal[(c & 63) * 3 + 2];
+}
+void gpu_ident(Gpu *g) { static const float I[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; memcpy(g->m, I, sizeof I); }
+int gpu_mpush(Gpu *g) { if (g->msp >= 32) return -1; memcpy(g->mstack[g->msp++], g->m, sizeof g->m); return 0; }
+void gpu_mpop(Gpu *g) { if (g->msp > 0) memcpy(g->m, g->mstack[--g->msp], sizeof g->m); }
+void gpu_move(Gpu *g, float x, float y, float z) {
+  float *m = g->m;
+  m[3] += m[0] * x + m[1] * y + m[2] * z; m[7] += m[4] * x + m[5] * y + m[6] * z; m[11] += m[8] * x + m[9] * y + m[10] * z;
+}
+static void mul3(Gpu *g, float a00, float a01, float a02, float a10, float a11, float a12, float a20, float a21, float a22) {
+  for (int r = 0; r < 3; r++) {
+    float *m = g->m + r * 4, b0 = m[0], b1 = m[1], b2 = m[2];
+    m[0] = b0 * a00 + b1 * a10 + b2 * a20; m[1] = b0 * a01 + b1 * a11 + b2 * a21; m[2] = b0 * a02 + b1 * a12 + b2 * a22;
+  }
+}
+void gpu_turn(Gpu *g, float ax, float ay, float az) {
+  if (ay != 0) { float c = cosf(ay), s = sinf(ay); mul3(g, c, 0, s, 0, 1, 0, -s, 0, c); }
+  if (ax != 0) { float c = cosf(ax), s = sinf(ax); mul3(g, 1, 0, 0, 0, c, -s, 0, s, c); }
+  if (az != 0) { float c = cosf(az), s = sinf(az); mul3(g, c, -s, 0, s, c, 0, 0, 0, 1); }
+}
+void gpu_size(Gpu *g, float sx, float sy, float sz) { mul3(g, sx, 0, 0, 0, sy, 0, 0, 0, sz); }
+
+int gpu_texture(Gpu *g, int id, int n, char *err) {
+  if (id <= 0) { g->tex_on = 0; return 0; }
+  const GpuImage *im = gpu_img(g, id, err); if (!im) return -1;
+  int rx = 0, ry = 0, rw = im->w, rh = im->h;
+  if (n > 0) { if (cell(im, n, &rx, &ry, err)) return -1; rw = im->cw; rh = im->ch; }
+  g->tex = im; g->trx = rx; g->try_ = ry; g->trw = rw; g->trh = rh; g->tex_on = 1;
+  g->tpow2 = !(rw & (rw - 1)) && !(rh & (rh - 1));
+  g->tru = g->trv = 1;
+  return 0;
+}
+void gpu_texrepeat(Gpu *g, float u, float v) { g->tru = u; g->trv = v; }
+
+/* triangle in world coordinates: light, camera, near clipping and raster */
+static void tri_world(Gpu *g, float ax, float ay, float az, float bx, float by, float bz, float cx, float cy, float cz, int c, const float *uv) {
+  float ux = bx - ax, uy = by - ay, uz = bz - az, vx = cx - ax, vy = cy - ay, vz = cz - az;
+  float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+  float facing = nx * (g->ex - ax) + ny * (g->ey - ay) + nz * (g->ez - az);
+  if (facing <= 0) { if (g->culling) return; nx = -nx; ny = -ny; nz = -nz; }
+  float V[3][5];
+  float P[3][3] = {{ax, ay, az}, {bx, by, bz}, {cx, cy, cz}};
+  int nin = 0;
+  for (int i = 0; i < 3; i++) {
+    float dx = P[i][0] - g->ex, dy = P[i][1] - g->ey, dz = P[i][2] - g->ez;
+    V[i][0] = dx * g->rx + dy * g->ry + dz * g->rz;
+    V[i][1] = dx * g->ux + dy * g->uy + dz * g->uz;
+    V[i][2] = dx * g->fx + dy * g->fy + dz * g->fz;
+    if (V[i][2] >= NEAR) nin++;
+  }
+  if (!nin) return;
+  if (g->fog_on && V[0][2] > g->fog_far && V[1][2] > g->fog_far && V[2][2] > g->fog_far) return;
+  float k = 1, ft = 0;
+  if (g->lighting) {
+    float nl = sqrtf(nx * nx + ny * ny + nz * nz); if (nl == 0) nl = 1;
+    float d = (nx * g->lx + ny * g->ly + nz * g->lz) / nl;
+    if (d < 0) d = 0;
+    k = g->ambient + (1 - g->ambient) * d;
+  }
+  if (g->fog_on) {
+    ft = ((V[0][2] + V[1][2] + V[2][2]) / 3 - g->fog_near) / (g->fog_far - g->fog_near);
+    ft = ft < 0 ? 0 : ft > 1 ? 1 : ft;
+  }
+  int tex = uv && g->tex_on;
+  uint32_t cc = 0;
+  if (tex) {
+    for (int i = 0; i < 64; i++) {
+      float r = g->pal[i * 3] * k, gg = g->pal[i * 3 + 1] * k, b = g->pal[i * 3 + 2] * k;
+      g->textable[i] = pack((int)(r + (g->fog_r - r) * ft), (int)(gg + (g->fog_g - gg) * ft), (int)(b + (g->fog_b - b) * ft));
+    }
+    float su = g->trw * g->tru, sv = g->trh * g->trv;
+    for (int i = 0; i < 3; i++) { V[i][3] = uv[i * 2] * su; V[i][4] = uv[i * 2 + 1] * sv; }
+  } else {
+    int ci = (c & 63) * 3;
+    float r = g->pal[ci] * k, gg = g->pal[ci + 1] * k, b = g->pal[ci + 2] * k;
+    cc = pack((int)(r + (g->fog_r - r) * ft), (int)(gg + (g->fog_g - gg) * ft), (int)(b + (g->fog_b - b) * ft));
+    for (int i = 0; i < 3; i++) V[i][3] = V[i][4] = 0;
+  }
+  g->tris++;
+  float f = g->focal, hw = g->w / 2.0f, hh = g->h / 2.0f;
+  float out[4][5]; int n = 0;
+  if (nin == 3) { memcpy(out, V, sizeof V); n = 3; }
+  else {
+    for (int i = 0; i < 3; i++) {
+      float *A = V[i], *B = V[(i + 1) % 3];
+      int ain = A[2] >= NEAR, bin = B[2] >= NEAR;
+      if (ain) memcpy(out[n++], A, sizeof(float) * 5);
+      if (ain != bin) {
+        float t = (NEAR - A[2]) / (B[2] - A[2]);
+        for (int j = 0; j < 5; j++) out[n][j] = A[j] + (B[j] - A[j]) * t;
+        out[n][2] = NEAR; n++;
+      }
+    }
+  }
+  float S[4][5];
+  for (int i = 0; i < n; i++) {
+    float w = 1 / out[i][2];
+    S[i][0] = hw + out[i][0] * f * w; S[i][1] = hh - out[i][1] * f * w; S[i][2] = w; S[i][3] = out[i][3] * w; S[i][4] = out[i][4] * w;
+  }
+  for (int i = 1; i + 1 < n; i++) {
+    float *A = S[0], *B = S[i], *C = S[i + 1];
+    if (tex) raster_tex(g, A[0], A[1], A[2], A[3], A[4], B[0], B[1], B[2], B[3], B[4], C[0], C[1], C[2], C[3], C[4]);
+    else raster(g, A[0], A[1], A[2], B[0], B[1], B[2], C[0], C[1], C[2], cc, 0);
+  }
+}
+
+void gpu_draw(Gpu *g, const float *t, const float *uv, int n, int c, const uint8_t *colors) {
+  const float *m = g->m;
+  g->sent += n;
+  if (g->hw) { if (g->dirty2d) g->hw->flush2d(g); g->hw->tris(g, t, uv, n, c, colors); return; }
+  for (int i = 0; i < n; i++) {
+    const float *p = t + i * 9;
+    float w[9];
+    for (int k = 0; k < 3; k++) {
+      float x = p[k * 3], y = p[k * 3 + 1], z = p[k * 3 + 2];
+      w[k * 3] = m[0] * x + m[1] * y + m[2] * z + m[3];
+      w[k * 3 + 1] = m[4] * x + m[5] * y + m[6] * z + m[7];
+      w[k * 3 + 2] = m[8] * x + m[9] * y + m[10] * z + m[11];
+    }
+    tri_world(g, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], colors ? colors[i] : c, uv ? uv + i * 6 : NULL);
+  }
+}
+void gpu_prim(Gpu *g, int kind, int c) { if (kind >= 0 && kind < PRIM_COUNT) gpu_draw(g, g->prims[kind].t, g->prims[kind].uv, g->prims[kind].n, c, NULL); }
+void gpu_tri3(Gpu *g, const float *v, int c, const float *uv) { gpu_draw(g, v, uv, 1, c, NULL); }
+
+static void to_view(Gpu *g, float x, float y, float z, float *v) {
+  const float *m = g->m;
+  float wx = m[0] * x + m[1] * y + m[2] * z + m[3], wy = m[4] * x + m[5] * y + m[6] * z + m[7], wz = m[8] * x + m[9] * y + m[10] * z + m[11];
+  float dx = wx - g->ex, dy = wy - g->ey, dz = wz - g->ez;
+  v[0] = dx * g->rx + dy * g->ry + dz * g->rz; v[1] = dx * g->ux + dy * g->uy + dz * g->uz; v[2] = dx * g->fx + dy * g->fy + dz * g->fz;
+}
+int gpu_proj(Gpu *g, float x, float y, float z, float *o) {
+  float v[3]; to_view(g, x, y, z, v);
+  if (v[2] < NEAR) return 0;
+  o[0] = g->w / 2.0f + v[0] * g->focal / v[2]; o[1] = g->h / 2.0f - v[1] * g->focal / v[2]; o[2] = v[2];
+  return 1;
+}
+void gpu_line3(Gpu *g, float x0, float y0, float z0, float x1, float y1, float z1, int c) {
+  g->sent += 1;
+  if (g->hw) {
+    float p[3] = {x0, y0, z0}, q[3] = {x1, y1, z1};
+    if (g->dirty2d) g->hw->flush2d(g);
+    g->hw->line3(g, p, q, c);
+    return;
+  }
+  float a[3], b[3]; to_view(g, x0, y0, z0, a); to_view(g, x1, y1, z1, b);
+  if (a[2] < NEAR && b[2] < NEAR) return;
+  if (a[2] < NEAR || b[2] < NEAR) {
+    if (a[2] < NEAR) { float t[3]; memcpy(t, a, sizeof t); memcpy(a, b, sizeof t); memcpy(b, t, sizeof t); }
+    float t = (NEAR - a[2]) / (b[2] - a[2]);
+    b[0] = a[0] + (b[0] - a[0]) * t; b[1] = a[1] + (b[1] - a[1]) * t; b[2] = NEAR;
+  }
+  float f = g->focal, hw = g->w / 2.0f, hh = g->h / 2.0f;
+  float ax = hw + a[0] * f / a[2], ay = hh - a[1] * f / a[2], aw = 1 / a[2], bx = hw + b[0] * f / b[2], by = hh - b[1] * f / b[2], bw = 1 / b[2];
+  int steps = (int)ceilf(fmaxf(fabsf(bx - ax), fabsf(by - ay))) + 1;
+  if (steps > 2048) steps = 2048;
+  uint32_t cc = col(g, c);
+  for (int i = 0; i < steps; i++) {
+    float t = steps > 1 ? (float)i / (steps - 1) : 0;
+    int qx = (int)floorf(ax + (bx - ax) * t), qy = (int)floorf(ay + (by - ay) * t);
+    if (qx < 0 || qy < 0 || qx >= g->w || qy >= g->h) continue;
+    float w = aw + (bw - aw) * t; int k = qy * g->w + qx;
+    if (w >= g->zb[k]) { g->zb[k] = w; g->fb[k] = cc; }
+  }
+}
+int gpu_tile3(Gpu *g, int id, int n, float x, float y, float z, float size, char *err) {
+  const GpuImage *im = gpu_img(g, id, err); if (!im) return -1;
+  int rx, ry; if (cell(im, n, &rx, &ry, err)) return -1;
+  gpu_billboard(g, im, rx, ry, im->cw, im->ch, x, y, z, size);
+  return 0;
+}
+void gpu_billboard(Gpu *g, const GpuImage *im, int rx, int ry, int rw, int rh, float x, float y, float z, float size) {
+  g->sent += 2;
+  float v[3]; to_view(g, x, y, z, v);
+  if (v[2] < NEAR || (g->fog_on && v[2] > g->fog_far)) return;
+  float f = g->focal / v[2], sw = size * f, sh = sw * rh / rw;
+  if (sw < 0.5f || sw > 4096) return;
+  float cx = g->w / 2.0f + v[0] * f, cy = g->h / 2.0f - v[1] * f;
+  int x0 = (int)lroundf(cx - sw / 2), y0 = (int)lroundf(cy - sh / 2), x1 = (int)lroundf(cx + sw / 2), y1 = (int)lroundf(cy + sh / 2);
+  if (x1 <= x0 || y1 <= y0) return;
+  float w = 1 / v[2], ft = 0;
+  if (g->fog_on) { ft = (v[2] - g->fog_near) / (g->fog_far - g->fog_near); ft = ft < 0 ? 0 : ft > 1 ? 1 : ft; }
+  if (g->hw) {
+    if (g->dirty2d) g->hw->flush2d(g);
+    g->hw->billboard(g, im, rx, ry, rw, rh, x0, y0, x1, y1, v[2], ft);
+    return;
+  }
+  uint32_t cache[64];
+  for (int k = 0; k < 64; k++) {
+    float r = g->pal[k * 3], gg = g->pal[k * 3 + 1], b = g->pal[k * 3 + 2];
+    cache[k] = pack((int)(r + (g->fog_r - r) * ft), (int)(gg + (g->fog_g - gg) * ft), (int)(b + (g->fog_b - b) * ft));
+  }
+  for (int py = y0 < 0 ? 0 : y0; py < (y1 > g->h ? g->h : y1); py++) {
+    int sy = ry + (int)((long)(py - y0) * rh / (y1 - y0)); if (sy >= ry + rh) sy = ry + rh - 1;
+    for (int qx = x0 < 0 ? 0 : x0; qx < (x1 > g->w ? g->w : x1); qx++) {
+      int sx = rx + (int)((long)(qx - x0) * rw / (x1 - x0)); if (sx >= rx + rw) sx = rx + rw - 1;
+      uint8_t c = im->px[sy * im->w + sx];
+      if (c == TRANSPARENT) continue;
+      int kk = py * g->w + qx;
+      if (w > g->zb[kk]) { g->zb[kk] = w; g->fb[kk] = cache[c & 63]; }
+    }
+  }
+}

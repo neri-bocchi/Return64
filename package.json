@@ -1,0 +1,12 @@
+{
+  "name": "return64",
+  "version": "0.2.0",
+  "description": "Fantasy virtual console with simple 3D, programmable in Lua, with .r64 ROMs and an emulator",
+  "bin": { "r64": "cli/r64.js" },
+  "scripts": {
+    "test": "node test/run.js",
+    "build": "node cli/r64.js build-all",
+    "serve": "node cli/serve.js 8064"
+  },
+  "license": "MIT"
+}

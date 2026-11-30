@@ -1,0 +1,8 @@
+dist/
+node_modules/
+.DS_Store
+examples/*.r64
+native/r64n
+native/r64n-headless
+native/build/
+*.sav

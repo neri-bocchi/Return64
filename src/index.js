@@ -1,0 +1,3 @@
+// Return64 - loader for Node.js (CLI and tests)
+for (const f of ['api', 'parser', 'runtime', 'compiler', 'r64vm', 'rom', 'model', 'font', 'gpu', 'io', 'machine']) require('./' + f + '.js');
+module.exports = globalThis.R64;

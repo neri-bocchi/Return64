@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Return64</title>
+<style>
+  :root { --fg: #e8e8f0; --dim: #8a8aa0; --accent: #ffd23f; --panel: #14141f; --btn: rgba(255,255,255,0.13); --btn-on: rgba(255,210,63,0.45); }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #000; color: var(--fg); font: 14px/1.4 system-ui, sans-serif; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
+  #screen-wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas#screen { image-rendering: pixelated; image-rendering: crisp-edges; background: #000; display: block; }
+  #menu { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: radial-gradient(circle at 50% 30%, #1d1d33, #000 70%); z-index: 20; overflow-y: auto; touch-action: pan-y; }
+  #menu.hidden { display: none; }
+  .card { width: min(520px, calc(100% - 32px)); margin: 24px auto; }
+  .logo { font: 900 44px/1 ui-monospace, monospace; letter-spacing: 2px; text-align: center; color: var(--accent); text-shadow: 3px 3px 0 #c02040; margin-bottom: 4px; }
+  .sub { text-align: center; color: var(--dim); margin-bottom: 20px; }
+  .carts { display: grid; gap: 10px; }
+  .cart { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-radius: 10px; background: var(--panel); border: 1px solid #2a2a40; color: var(--fg); font-size: 16px; cursor: pointer; text-align: left; width: 100%; }
+  .cart:active, .cart:hover { border-color: var(--accent); }
+  .cart small { color: var(--dim); display: block; font-size: 12px; }
+  .cart .ico { width: 38px; height: 28px; border-radius: 4px; background: linear-gradient(135deg, #c02040, #ffd23f); flex: none; }
+  .load { margin-top: 14px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .load label, .load a { flex: 1; text-align: center; padding: 12px; border-radius: 10px; border: 1px dashed #44445f; color: var(--fg); cursor: pointer; text-decoration: none; min-width: 140px; }
+  #err { color: #ff7a7a; margin-top: 12px; text-align: center; white-space: pre-wrap; }
+  /* touch controls */
+  #touch { position: fixed; inset: 0; pointer-events: none; z-index: 10; display: none; }
+  body.touch #touch { display: block; }
+  .tb { position: absolute; pointer-events: none; border-radius: 50%; background: var(--btn); border: 2px solid rgba(255,255,255,0.18); color: rgba(255,255,255,0.7); font: 700 18px system-ui; display: flex; align-items: center; justify-content: center; }
+  .tb.on { background: var(--btn-on); }
+  #dpad { left: max(18px, env(safe-area-inset-left)); bottom: 22px; width: 150px; height: 150px; }
+  #dpad .arm { position: absolute; background: rgba(255,255,255,0.1); border-radius: 6px; }
+  #dpad .arm.on { background: var(--btn-on); }
+  #bA { right: max(20px, env(safe-area-inset-right)); bottom: 60px; width: 74px; height: 74px; }
+  #bB { right: calc(max(20px, env(safe-area-inset-right)) + 86px); bottom: 26px; width: 64px; height: 64px; }
+  #bStart { left: 50%; transform: translateX(-50%); bottom: 10px; width: 84px; height: 30px; border-radius: 15px; font-size: 12px; }
+  #topbar { position: fixed; top: 6px; right: 8px; z-index: 15; display: flex; gap: 6px; opacity: 0.55; }
+  #topbar button { background: rgba(0,0,0,0.5); color: #fff; border: 1px solid #555; border-radius: 6px; padding: 4px 9px; font-size: 13px; }
+  #topbar.hidden { display: none; }
+  /* portrait: screen on top, controls below */
+  @media (orientation: portrait) {
+    body.touch #screen-wrap { align-items: flex-start; padding-top: max(48px, 8vh); }
+    body.touch #dpad { bottom: 70px; transform: scale(1.15); transform-origin: left bottom; }
+    body.touch #bA { bottom: 120px; }
+    body.touch #bB { bottom: 76px; }
+    body.touch #bStart { bottom: 24px; }
+  }
+</style>
+</head>
+<body>
+<div id="screen-wrap"><canvas id="screen" width="640" height="480"></canvas></div>
+
+<div id="touch">
+  <div id="dpad" class="tb" style="border-radius:50%">
+    <div class="arm" data-b="2" style="left:50px;top:4px;width:50px;height:50px"></div>
+    <div class="arm" data-b="3" style="left:50px;bottom:4px;width:50px;height:50px"></div>
+    <div class="arm" data-b="0" style="left:4px;top:50px;width:50px;height:50px"></div>
+    <div class="arm" data-b="1" style="right:4px;top:50px;width:50px;height:50px"></div>
+  </div>
+  <div id="bA" class="tb">A</div>
+  <div id="bB" class="tb">B</div>
+  <div id="bStart" class="tb">START</div>
+</div>
+
+<div id="topbar" class="hidden">
+  <button id="btnFs" title="Fullscreen">⛶</button>
+  <button id="btnMute" title="Sound">🔊</button>
+  <button id="btnMenu" title="Menu">☰</button>
+</div>
+
+<div id="menu">
+  <div class="card">
+    <div class="logo">RETURN64</div>
+    <div class="sub">virtual console · 640×480 · Lua · 64 colors · 3D</div>
+    <div class="carts" id="carts"></div>
+    <div class="load">
+      <label>📂 Load ROM (.r64)<input type="file" id="file" accept=".r64,application/octet-stream" hidden></label>
+      <a href="ide.html" id="ideLink">🛠 Open the IDE</a>
+    </div>
+    <div id="err"></div>
+  </div>
+</div>
+
+<!--ROM-->
+<script src="../src/api.js"></script>
+<script src="../src/parser.js"></script>
+<script src="../src/runtime.js"></script>
+<script src="../src/compiler.js"></script>
+<script src="../src/r64vm.js"></script>
+<script src="../src/rom.js"></script>
+<script src="../src/model.js"></script>
+<script src="../src/font.js"></script>
+<script src="../src/gpu.js"></script>
+<script src="../src/io.js"></script>
+<script src="../src/machine.js"></script>
+<script src="examples.js"></script>
+<script src="player.js"></script>
+</body>
+</html>

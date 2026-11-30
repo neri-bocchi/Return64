@@ -1,0 +1,184 @@
+#!/bin/sh
+# Return64 Native tests (embedded Lua 5.3)
+cd "$(dirname "$0")/.." || exit 1
+R=./r64n-headless
+T=$(mktemp -d)
+ok=0; failures=0
+pass() { ok=$((ok + 1)); }
+fail() { failures=$((failures + 1)); echo "FAIL $1"; }
+
+# 1. real Lua 5.3: the output must match the expected one
+if $R test tests/language.lua --frames 1 2>/dev/null | diff -u tests/language.expected - > "$T/diff"; then pass; else fail "language"; cat "$T/diff"; fi
+
+# 1b. fonts: the console's (UTF-8 text) and a custom one from a PNG; the web must measure the same
+if $R test tests/source.lua --frames 1 2>/dev/null | diff -q tests/source.expected - >/dev/null; then pass; else fail "fonts"; fi
+if command -v node >/dev/null 2>&1; then
+  if node ../cli/r64.js run tests/source.lua --frames 1 2>/dev/null | sed -n 's/^log: //p' | diff -q tests/source.expected - >/dev/null; then pass; else fail "fonts in the web version"; fi
+fi
+
+# 1c. 4 players, keys by name and typed text (same on the web)
+TA="--frames 2 --press A --press2 UP --keys q,space,f1"
+if $R test tests/keyboard.lua $TA --type "Hello ñ" 2>/dev/null | diff -q tests/keyboard.expected - >/dev/null; then pass; else fail "keyboard and players"; fi
+if command -v node >/dev/null 2>&1; then
+  if node ../cli/r64.js run tests/keyboard.lua $TA --type "Hello ñ" 2>/dev/null | sed -n 's/^log: //p' | diff -q tests/keyboard.expected - >/dev/null; then pass; else fail "keyboard and players in the web version"; fi
+fi
+# virtual GPU: 100000 triangles per frame; if it goes over, the frame slows down (the CPU does not pay per triangle)
+if $R test tests/gpu.lua --frames 10 2>&1 | grep -q "slow frames"; then fail "GPU within budget"; else pass; fi
+if $R test tests/gpu.lua --frames 10 --press A 2>&1 | grep -q "slow frames"; then pass; else fail "GPU over the triangle budget"; fi
+# mesh limits: 20000 triangles, 512 meshes, 64 MB of VRAM (same in the web version)
+if $R test tests/meshes.lua --frames 1 2>/dev/null | diff -q tests/meshes.expected - >/dev/null; then pass; else fail "mesh and VRAM limits"; fi
+if command -v node >/dev/null 2>&1; then
+  if node ../cli/r64.js run tests/meshes.lua --frames 1 2>/dev/null | sed -n 's/^log: //p' | diff -q tests/meshes.expected - >/dev/null; then pass; else fail "mesh and VRAM limits in the web version"; fi
+fi
+
+# libraries: "-- include: name" inserts lib/name.lua on a single line (the game's lines do not change)
+if $R test tests/include.lua --frames 1 2>/dev/null | grep -v '^OK' | diff -q tests/include.expected - >/dev/null; then pass; else fail "library include"; fi
+if command -v node >/dev/null 2>&1; then
+  if node ../cli/r64.js run tests/include.lua --frames 1 2>/dev/null | sed -n 's/^log: //p' | diff -q tests/include.expected - >/dev/null; then pass; else fail "library include in the web version"; fi
+fi
+printf -- '-- include: nonexistent\nprint(1)' > "$T/inc.lua"
+case "$($R build "$T/inc.lua" -o "$T/inc.r64" 2>&1)" in *"line 1"*"nonexistent"*) pass ;; *) fail "include of a library that does not exist" ;; esac
+mkdir -p "$T/inc2"; printf 'local x = = 1' > "$T/inc2/broken.lua"; printf 'print(1)\n-- include: broken' > "$T/inc2.lua"
+case "$($R build "$T/inc2.lua" -o "$T/inc2.r64" 2>&1)" in *"line 2"*"broken.lua:1"*) pass ;; *) fail "include of a library with errors" ;; esac
+# backward compatibility: "-- include: fisica" loads physics.lua and binds the local variable fisica
+mkdir -p "$T/lib"; printf 'return {x = 7}' > "$T/lib/physics.lua"; printf -- '-- include: fisica\nprint(fisica.x)' > "$T/fis.lua"
+if [ "$($R test "$T/fis.lua" --frames 1 2>/dev/null)" = "7" ]; then pass; else fail "include: fisica (compat)"; fi
+
+# r64n bench: calibrates the load up to the spec limit and measures
+case "$($R bench bench/cpu_arithmetic.lua bench/gpu_meshes.lua --frames 5 --seconds 1 2>/dev/null)" in
+  *"cpu_arithmetic     CPU  9"*"gpu_meshes"*"GPU  9"*) pass ;; *) fail "r64n bench" ;; esac
+
+# .glb models: glModel with a texture (correctly oriented), plain color and animation (same on the web)
+if $R test tests/models.lua --img tests/models --frames 1 2>/dev/null | grep -v '^OK' | diff -q tests/models.expected - >/dev/null; then pass; else fail "glb models"; fi
+if command -v node >/dev/null 2>&1; then
+  if node ../cli/r64.js run tests/models.lua --img tests/models --frames 1 2>/dev/null | sed -n 's/^log: //p' | diff -q tests/models.expected - >/dev/null; then pass; else fail "glb models in the web version"; fi
+  # the cartridge with models built here and the one built on the web carry the same meshes and textures
+  if $R build tests/models.lua --img tests/models -o "$T/mod.r64" >/dev/null 2>&1 && node ../cli/r64.js build tests/models.lua --img tests/models -o "$T/modw.r64" >/dev/null 2>&1 && node -e "
+    const R = require('../src/index.js'), fs = require('fs');
+    const a = R.decodeROM(new Uint8Array(fs.readFileSync('$T/mod.r64'))), b = R.decodeROM(new Uint8Array(fs.readFileSync('$T/modw.r64')));
+    const eq = (x, y) => x.length === y.length && x.every((v, i) => v === y[i]);
+    if (a.models.length !== 2 || b.models.length !== 2) process.exit(1);
+    for (const m of a.models) {
+      const o = b.models.find(x => x.name === m.name);
+      if (!o || !eq(m.pos, o.pos) || !eq(m.idx, o.idx) || !eq(m.cols, o.cols) || !!m.uv !== !!o.uv || (m.uv && !eq(m.uv, o.uv))) process.exit(1);
+    }
+    for (const im of a.images) { const o = b.images.find(x => x.name === im.name); if (!o || !eq(im.px, o.px)) process.exit(1); }
+  " 2>/dev/null; then pass; else fail "models: the native cartridge and the web one are equal"; fi
+fi
+if $R test "$T/mod.r64" --frames 1 2>/dev/null | grep -v '^OK' | diff -q tests/models.expected - >/dev/null; then pass; else fail "models from the cartridge"; fi
+printf 'glTF' > "$T/bad.glb"; mkdir -p "$T/bad"; cp "$T/bad.glb" "$T/bad/x.glb"; printf 'print(1)' > "$T/bad.lua"
+case "$($R build "$T/bad.lua" -o "$T/bad.r64" 2>&1)" in *"x.glb"*) pass ;; *) fail "a broken .glb model gives a clear error" ;; esac
+
+# 2. errors with clear messages (in English and with the line)
+while IFS= read -r line; do
+  case "$line" in "#"*|"") continue ;; esac
+  printf '%s' "${line%% => *}" | tr '|' '\n' > "$T/e.lua"
+  expected="${line#* => }"
+  output=$($R test "$T/e.lua" --frames 3 2>&1)
+  case "$output" in *"$expected"*) pass ;; *) fail "expected: $expected"; echo "   got: $output" ;; esac
+done < tests/errors.txt
+
+# 3. a game that goes over the budget slows down without failing
+case "$($R test tests/slow.lua --frames 5 2>&1)" in *"OK"*"slow frames"*) pass ;; *) fail "slowdown" ;; esac
+
+# 4. cartridges: build, load, detect corruption and compatibility with the web version
+if $R build ../examples/05_dungeon.lua -o "$T/m.r64" --source >/dev/null && $R test "$T/m.r64" --frames 30 2>&1 | grep -q "^OK"; then pass; else fail "native cartridge"; fi
+cp "$T/m.r64" "$T/broken.r64"; printf 'X' | dd of="$T/broken.r64" bs=1 seek=60 conv=notrunc 2>/dev/null
+if $R test "$T/broken.r64" 2>&1 | grep -q "checksum"; then pass; else fail "detect a corrupt ROM"; fi
+for rom in ../roms/*.r64; do
+  [ -e "$rom" ] || continue
+  if $R test "$rom" --frames 30 --press A 2>&1 | grep -q "^OK"; then pass; else fail "web ROM $rom"; fi
+done
+if command -v node >/dev/null 2>&1; then
+  if node -e "
+    const R = require('../src/index.js'), fs = require('fs');
+    const rom = R.decodeROM(new Uint8Array(fs.readFileSync('$T/m.r64')));
+    if (rom.title !== 'Dungeon 64' || rom.images.length !== 5 || rom.w !== 640) process.exit(1);
+  " 2>/dev/null; then pass; else fail "the web version reads the native cartridge"; fi
+fi
+
+# 5. R64 CPU: v4 cartridges (without source code) that behave the same as the original code
+if $R build tests/language.lua -o "$T/l.r64" >/dev/null && $R test "$T/l.r64" --frames 1 2>/dev/null | diff -q tests/language.expected - >/dev/null; then pass; else fail "language in R64 ASM"; fi
+if grep -q "Lua 5.3 Test" "$T/l.r64"; then pass; else fail "the v4 cartridge does not show the title"; fi
+if grep -q "language.expected\|string.format" "$T/l.r64"; then fail "the v4 cartridge exposes the code"; else pass; fi
+for f in ../examples/*.lua; do
+  b=$(basename "$f" .lua)
+  if $R build "$f" -o "$T/$b.r64" >/dev/null && $R test "$f" --frames 120 --press A,RIGHT --png "$T/$b.a.png" >/dev/null 2>&1 &&
+     $R test "$T/$b.r64" --frames 120 --press A,RIGHT --png "$T/$b.b.png" >/dev/null 2>&1 && cmp -s "$T/$b.a.png" "$T/$b.b.png"
+  then pass; else fail "R64 ASM of $b (the image does not match the original code)"; fi
+done
+printf 'function update()\n  x = x + dx\n  if x > 632 then\n    dx = -dx\n    beep(440, 2)\n  end\nend\n' > "$T/d.lua"
+if $R dump "$T/d.lua" | grep -q "SYS   beep, r0, 2 arg"; then pass; else fail "dump with SYS"; fi
+# backward compatibility: usocpu/usogpu compile to the same BIOS services, shown with their English names
+printf 'function update()\n  local a, b = usocpu(), usogpu()\nend\n' > "$T/u.lua"
+if $R dump "$T/u.lua" | grep -q "SYS   cpuuse" && $R dump "$T/u.lua" | grep -q "SYS   gpuuse"; then pass; else fail "usocpu/usogpu aliases"; fi
+if command -v node >/dev/null 2>&1; then
+  # the web version runs the v4 cartridges and they look the same as the source code (same random seed)
+  for f in ../examples/*.lua; do
+    b=$(basename "$f" .lua)
+    $R build "$f" --source -o "$T/$b.v3.r64" >/dev/null
+    if node -e "
+      Date.now = () => 1234567;
+      const R = require('../src/index.js'), fs = require('fs');
+      const run = file => { const m = new R.Machine({ onLog: () => {}, onError: () => {} });
+        m.load(new Uint8Array(fs.readFileSync(file))); m.input.keys = 18;
+        for (let i = 0; i < 120 && !m.error; i++) { m.step(); m.render(); }
+        if (m.error) throw m.error; return Buffer.from(m.gpu.fb.buffer).toString('base64'); };
+      process.exit(run('$T/$b.r64') === run('$T/$b.v3.r64') ? 0 : 1);
+    " 2>/dev/null; then pass; else fail "the web version runs the R64 ASM of $b"; fi
+  done
+  # the verifier rejects tampered R64 code (with the checksum fixed)
+  if node -e "
+    const fs = require('fs'), d = fs.readFileSync('$T/01_hello.r64');
+    let p = 10; for (let k = 0; k < 2; k++) p += 2 + d.readUInt16LE(p);
+    const code = p + 4 + 5;                  /* code section: R64A + version */
+    let q = code; while (d[q] & 0x80) q++; q++; while (d[q] & 0x80) q++; q += 5; while (d[q] & 0x80) q++; q++;
+    d.writeUInt32LE(((0x25 << 26) | (200 << 18) | 3) >>> 0, q);      /* CALL r200: nonexistent register */
+    let c = ~0; for (let i = 0; i < d.length - 4; i++) { c ^= d[i]; for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1; }
+    d.writeUInt32LE((~c) >>> 0, d.length - 4);
+    fs.writeFileSync('$T/bad.r64', d);
+  " && $R test "$T/bad.r64" 2>&1 | grep -q "invalid ROM: incorrect R64 code"; then pass; else fail "the verifier did not reject tampered R64 code"; fi
+fi
+
+# budget control: cpuuse(), gpuuse(), warnings and strict mode (same in the native and the web versions)
+expected="cpu rises true, measures the loop true|gpu 120 triangles|compat true true"
+if [ "$($R test tests/budget.lua --frames 5 2>/dev/null | grep -v '^OK' | tr '\n' '|' | sed 's/|$//')" = "$expected" ]; then pass; else fail "cpuuse and gpuuse"; fi
+case "$($R test tests/overrun.lua --frames 90 2>&1)" in
+  *"WARNING frame 0: CPU 150%"*"WARNING frame 60: CPU 150%"*OK*"[there were slow frames]"*) pass ;; *) fail "warning for a frame over the CPU budget" ;; esac
+case "$($R test tests/overrun_gpu.lua --frames 3 2>&1)" in *"GPU 120% (120000 of 100000 triangles)"*OK*) pass ;; *) fail "warning for a frame over the GPU budget" ;; esac
+case "$($R test tests/overrun.lua --frames 5 --strict 2>&1)" in
+  *"line 4: strict mode: the frame went over the CPU budget"*) pass ;; *) fail "strict mode: CPU" ;; esac
+case "$($R test tests/overrun_gpu.lua --frames 3 --strict 2>&1)" in
+  *"line 8: strict mode: the frame went over the GPU budget (102000 of 100000"*) pass ;; *) fail "strict mode: GPU" ;; esac
+if command -v node >/dev/null 2>&1; then
+  if [ "$(node ../cli/r64.js run tests/budget.lua --frames 5 2>/dev/null | sed -n 's/^log: //p' | tr '\n' '|' | sed 's/|$//')" = "$expected" ]; then pass; else fail "cpuuse and gpuuse in the web version"; fi
+  case "$(node ../cli/r64.js run tests/overrun_gpu.lua --frames 3 --strict 2>&1)" in
+    *"line 8): strict mode: the frame went over the GPU budget (102000 of 100000"*) pass ;; *) fail "strict mode in the web version" ;; esac
+fi
+
+# 6. examples: 300 frames without errors
+for f in ../examples/*.lua; do
+  output=$($R test "$f" --frames 300 --press A,RIGHT,UP 2>&1)
+  case "$output" in OK*) pass ;; *) fail "example $f"; echo "   $output" ;; esac
+done
+
+# OpenGL renderer: each example must look the same as with the software renderer (up to 1% different pixels,
+# because of triangle edges). Needs r64n with SDL and a GPU: if there is none, it is skipped.
+if [ -x ./r64n ] && command -v node >/dev/null 2>&1 && ./r64n test tests/gpu.lua --frames 1 --gpu >/dev/null 2>&1; then
+  for f in ../examples/*.lua tests/engine.lua; do
+    n=$(basename "$f" .lua)
+    ./r64n test "$f" --frames 120 --png "$T/$n-sw.png" >/dev/null 2>&1
+    ./r64n test "$f" --frames 120 --gpu --png "$T/$n-gl.png" >/dev/null 2>&1
+    # the fortress has many walls seen at a grazing angle with high-contrast textures: there the software
+    # renderer (perspective corrected every 16 pixels) and OpenGL (every pixel) pick another texel in ~1.2% of the screen
+    limit=1; [ "$n" = 09_fortress ] && limit=2
+    if node tests/compare.js "$T/$n-sw.png" "$T/$n-gl.png" $limit >/dev/null; then pass; else fail "OpenGL renderer differs from software: $n"; fi
+  done
+else
+  echo "(no OpenGL: skipping the OpenGL renderer tests)"
+fi
+
+rm -rf "$T"
+echo
+echo "$ok ok, $failures failures"
+[ "$failures" -eq 0 ]

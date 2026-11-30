@@ -1,0 +1,14 @@
+# program (lines separated by |) => text that must appear in the output
+function update()|  local t = {}|  print(t.a.b)|end => line 3: attempt to index a nil value (field 'a')
+function update()|  missing()|end => line 2: attempt to call a nil value (global 'missing')
+function update()|  local x = nil + 1|end => line 2: attempt to perform arithmetic on a nil value
+local function f() return f() + 1 end|function update() f() end => infinite recursion
+function update()|  if x then|end => Compile error (line 3)
+function update()|  while true do end|end => no frame finished
+function update()|  local t = {}|  for i = 1, 1e8 do t[i] = string.rep("x", 1000) .. i end|end => not enough memory
+function update()|  blit("nothing", 0, 0)|end => no such image: 'nothing'
+function update()|  glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush() glPush()|end => matrix stack full
+function update()|  glPop = 5|end => line 2: 'glPop' is a console function: it cannot be replaced
+function print() end => line 1: 'print' is a console function
+rawset(_G, "cls", 1) => line 1: 'cls' is a console function
+setmetatable(_G, nil) => cannot change the metatable of the globals

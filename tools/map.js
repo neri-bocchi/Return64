@@ -1,0 +1,666 @@
+#!/usr/bin/env node
+// Return64 - Quake-style map compiler: .map (TrenchBroom format) -> Lua data for lib/bsp.lua
+//
+// Usage: node tools/map.js level.map [-o out.lua] [--samples N]
+//        (by default it writes map.lua next to the .map; the game uses it with "-- include: map")
+//
+// It is an engine of our own that uses the same techniques as Quake 1's (not its code):
+//   1. CSG: each brush (convex solid) is turned into faces, and the parts covered by other brushes are removed.
+//   2. BSP: a tree that splits space with the planes of the faces; each leaf is empty or solid.
+//   3. Portals: the openings between neighboring empty leaves. With them the map is flooded from the player to
+//      discard the faces that can only be seen from outside (if the map has a "leak", a warning is printed).
+//   4. Zones (clusters): neighboring empty leaves grouped by region. The PVS says which zones can be seen from
+//      each zone; Quake computes it exactly with the portals, here it is approximated by casting rays between portals.
+//   5. Baked light: the map lights ("light" entities) are computed once, with shadows, on a grid of
+//      16 texels like Quake's lightmaps. The console shades one level per mesh (glAmbient), so
+//      each zone has one mesh per light level.
+//   6. Textures: all of them in one image (atlas) divided into cells. Faces are cut on the texture grid
+//      so that each piece uses a single cell and the texture repeats correctly.
+//
+// Optional "worldspawn" keys (added as properties in TrenchBroom):
+//   textures   names of the atlas cells in order, separated by commas (required)
+//   atlas      name of the atlas image (default "textures")
+//   cell       size of each cell in pixels, "32" or "32 32" (default 32)
+//   columns    cells per row of the atlas (default: the number of textures, at most 8)
+//   scale      map units per meter (default 32: the player is 56 units tall, 1.75 m)
+//   light      minimum light on the whole map, as in Quake (default 10)
+//   levels     number of light levels (default 8)
+//   zone       size of the zones in units (default 256)
+//   lightstep  light grid in texels (default 16)
+// Special textures: "clip" (collides but is neither drawn nor hides anything), "skip" (hides but is not drawn)
+// and the ones that start with "*" (glow on their own, like Quake's lava).
+'use strict';
+const fs = require('fs');
+const path = require('path');
+
+const EPS = 0.01;          // "on the plane" tolerance, in units
+const HUGE = 65536;
+
+// ------------------------------------------------------------------ vectors
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const mul = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const len = (a) => Math.sqrt(dot(a, a));
+const norm = (a) => { const l = len(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+
+// ------------------------------------------------------------------ reading the .map
+function parseMap(text) {
+  // tokens: ( ) [ ] { } quoted strings and words
+  const tok = [];
+  const re = /\/\/[^\n]*|"([^"]*)"|([(){}[\]])|([^\s(){}[\]"]+)/g;
+  let m;
+  while ((m = re.exec(text))) {
+    if (m[0].startsWith('//')) continue;
+    if (m[1] !== undefined) tok.push({ s: m[1], q: true });
+    else tok.push({ s: m[0], q: false });
+  }
+  let i = 0;
+  const next = () => { if (i >= tok.length) throw new Error('the .map ends too early'); return tok[i++]; };
+  const expect = (s) => { const t = next(); if (t.s !== s || t.q) throw new Error(`expected '${s}' but got '${t.s}'`); };
+  const number = () => { const t = next(); const v = Number(t.s); if (!Number.isFinite(v)) throw new Error(`expected a number but got '${t.s}'`); return v; };
+  const point = () => { expect('('); const p = [number(), number(), number()]; expect(')'); return p; };
+  const entities = [];
+  while (i < tok.length) {
+    expect('{');
+    const ent = { keys: {}, brushes: [] };
+    for (;;) {
+      const t = next();
+      if (t.s === '}' && !t.q) break;
+      if (t.q) { const v = next(); ent.keys[t.s] = v.s; continue; }
+      if (t.s !== '{') throw new Error(`unexpected token '${t.s}'`);
+      const sides = [];
+      for (;;) {
+        if (tok[i].s === '}' && !tok[i].q) { i++; break; }
+        const p0 = point(), p1 = point(), p2 = point();
+        const tex = next().s;
+        let side;
+        if (tok[i].s === '[') {          // Valve 220 format: [ ux uy uz uoff ] [ vx vy vz voff ] rot sx sy
+          expect('['); const u = [number(), number(), number()]; const uo = number(); expect(']');
+          expect('['); const v = [number(), number(), number()]; const vo = number(); expect(']');
+          number(); const sx = number() || 1, sy = number() || 1;
+          side = { valve: true, u: mul(u, 1 / sx), v: mul(v, 1 / sy), uo, vo };
+        } else {
+          const xo = number(), yo = number(), rot = number(), sx = number(), sy = number();
+          side = { valve: false, xo, yo, rot, sx: sx || 1, sy: sy || 1 };
+          // Quake 2/3 add 3 more numbers: they are ignored
+          while (i < tok.length && !tok[i].q && /^-?[\d.]+$/.test(tok[i].s)) i++;
+        }
+        // plane as in qbsp: normal = (p0 - p1) x (p2 - p1), pointing out of the brush
+        const n = norm(cross(sub(p0, p1), sub(p2, p1)));
+        side.n = n; side.d = dot(n, p1); side.tex = tex;
+        sides.push(side);
+      }
+      ent.brushes.push(sides);
+    }
+    entities.push(ent);
+  }
+  return entities;
+}
+
+// ------------------------------------------------------------------ polygons (windings)
+function baseWinding(n, d) {
+  // a huge square on the plane
+  const ax = Math.abs(n[0]), ay = Math.abs(n[1]), az = Math.abs(n[2]);
+  let up = az >= ax && az >= ay ? [1, 0, 0] : [0, 0, 1];
+  const org = mul(n, d);
+  up = norm(sub(up, mul(n, dot(up, n))));
+  const right = cross(up, n);
+  const A = mul(up, HUGE), D = mul(right, HUGE);
+  return [sub(add(org, A), D), add(add(org, A), D), add(sub(org, A), D), sub(sub(org, A), D)];
+}
+
+// splits w with the plane (n, d): returns {front, back, on}; on = true if it is coplanar
+function split(w, n, d, eps = EPS) {
+  const dist = w.map(p => dot(n, p) - d);
+  let f = 0, b = 0;
+  for (const x of dist) { if (x > eps) f++; else if (x < -eps) b++; }
+  if (!f && !b) return { front: null, back: null, on: true };
+  if (!b) return { front: w, back: null };
+  if (!f) return { front: null, back: w };
+  const F = [], B = [];
+  for (let i = 0; i < w.length; i++) {
+    const p = w[i], q = w[(i + 1) % w.length], dp = dist[i], dq = dist[(i + 1) % w.length];
+    if (dp >= -eps) F.push(p);
+    if (dp <= eps) B.push(p);
+    if ((dp > eps && dq < -eps) || (dp < -eps && dq > eps)) {
+      const t = dp / (dp - dq);
+      const r = [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t];
+      F.push(r); B.push(r);
+    }
+  }
+  return { front: F.length >= 3 ? F : null, back: B.length >= 3 ? B : null };
+}
+// what is left of w behind the plane (n, d)
+function clip(w, n, d) {
+  const r = split(w, n, d);
+  if (r.on) return w;
+  return r.back;
+}
+function area(w) {
+  let a = [0, 0, 0];
+  for (let i = 1; i + 1 < w.length; i++) a = add(a, cross(sub(w[i], w[0]), sub(w[i + 1], w[0])));
+  return len(a) / 2;
+}
+const center = (w) => mul(w.reduce((s, p) => add(s, p), [0, 0, 0]), 1 / w.length);
+
+// faces of a convex polyhedron given by planes with the normal pointing outwards
+function polyhedron(planes) {
+  const faces = [];
+  for (let i = 0; i < planes.length; i++) {
+    let w = baseWinding(planes[i].n, planes[i].d);
+    for (let j = 0; j < planes.length && w; j++) {
+      if (j === i) continue;
+      if (Math.abs(dot(planes[i].n, planes[j].n) - 1) < 1e-6 && Math.abs(planes[i].d - planes[j].d) < EPS) {
+        if (j < i) { w = null; break; } else continue;   // repeated plane
+      }
+      w = clip(w, planes[j].n, planes[j].d);
+    }
+    if (w && area(w) > 0.01) faces.push({ w, plane: i });
+  }
+  return faces;
+}
+
+// ------------------------------------------------------------------ Quake textures
+const AXES = [
+  [[0, 0, 1], [1, 0, 0], [0, -1, 0]], [[0, 0, -1], [1, 0, 0], [0, -1, 0]],
+  [[1, 0, 0], [0, 1, 0], [0, 0, -1]], [[-1, 0, 0], [0, 1, 0], [0, 0, -1]],
+  [[0, 1, 0], [1, 0, 0], [0, 0, -1]], [[0, -1, 0], [1, 0, 0], [0, 0, -1]],
+];
+// s and t vectors (in texels per unit) and their offsets, like qbsp's TextureAxisFromPlane
+function textureAxes(side) {
+  if (side.valve) return { s: side.u, so: side.uo, t: side.v, to: side.vo };
+  let best = 0, md = -Infinity;
+  for (let i = 0; i < 6; i++) { const d = dot(side.n, AXES[i][0]); if (d > md + 1e-9) { md = d; best = i; } }
+  const v = [AXES[best][1].slice(), AXES[best][2].slice()];
+  let sinv, cosv;
+  const r = ((side.rot % 360) + 360) % 360;
+  if (r === 0) { sinv = 0; cosv = 1; } else if (r === 90) { sinv = 1; cosv = 0; }
+  else if (r === 180) { sinv = 0; cosv = -1; } else if (r === 270) { sinv = -1; cosv = 0; }
+  else { sinv = Math.sin(r * Math.PI / 180); cosv = Math.cos(r * Math.PI / 180); }
+  const sv = v[0][0] ? 0 : v[0][1] ? 1 : 2, tv = v[1][0] ? 0 : v[1][1] ? 1 : 2;
+  for (let i = 0; i < 2; i++) {
+    const ns = cosv * v[i][sv] - sinv * v[i][tv], nt = sinv * v[i][sv] + cosv * v[i][tv];
+    v[i][sv] = ns; v[i][tv] = nt;
+  }
+  return { s: mul(v[0], 1 / side.sx), so: side.xo, t: mul(v[1], 1 / side.sy), to: side.yo };
+}
+
+// ------------------------------------------------------------------ compiler
+function compile(text, opts = {}) {
+  const warnings = [];
+  const ents = parseMap(text);
+  const world = ents.find(e => e.keys.classname === 'worldspawn');
+  if (!world) throw new Error('the map has no worldspawn');
+  const K = world.keys;
+  const names = (K.textures || '').split(',').map(s => s.trim()).filter(Boolean);
+  if (!names.length) throw new Error('missing "textures" key in worldspawn (the names of the atlas cells, in order)');
+  const cell = (K.cell || '32').trim().split(/\s+/).map(Number);
+  const cw = cell[0] || 32, ch = cell[1] || cw;
+  const columns = Math.max(1, Math.round(Number(K.columns) || Math.min(names.length, 8)));
+  const aw = cw * columns, ah = ch * Math.ceil(names.length / columns);
+  const scale = Number(K.scale) || 32;
+  const minLight = K.light !== undefined ? Number(K.light) : 10;
+  const NLEV = Math.max(2, Math.min(32, Number(K.levels) || 8));
+  const ZONE = Number(K.zone) || 256;
+  const LSTEP = Number(K.lightstep) || 16;
+  const SAMPLES = opts.samples || 400;
+
+  // solid brushes: the world's and func_group's (TrenchBroom groups and layers). Other entities
+  // with brushes also count as world, with a warning.
+  const brushes = [];
+  for (const e of ents) {
+    if (!e.brushes.length) continue;
+    const cls = e.keys.classname;
+    if (cls !== 'worldspawn' && cls !== 'func_group') warnings.push(`entity ${cls} has brushes: they are taken as part of the world`);
+    for (const sides of e.brushes) {
+      const faces = polyhedron(sides);
+      if (faces.length < 4) { warnings.push('a degenerate brush was discarded'); continue; }
+      const pts = faces.flatMap(c => c.w);
+      const min = [0, 1, 2].map(k => Math.min(...pts.map(p => p[k])));
+      const max = [0, 1, 2].map(k => Math.max(...pts.map(p => p[k])));
+      const clip = sides.every(l => l.tex.toLowerCase() === 'clip');
+      brushes.push({ sides, faces, min, max, clip });
+    }
+  }
+  if (!brushes.length) throw new Error('the map has no brushes');
+  const solids = brushes.filter(b => !b.clip);
+
+  // ---------- 1. CSG: parts of each face that are not inside another brush
+  const overlap = (a, b) => [0, 1, 2].every(k => a.min[k] <= b.max[k] + EPS && b.min[k] <= a.max[k] + EPS);
+  function outsideOf(w, n, B, keep) {
+    const outside = [];
+    let cur = w;
+    for (const l of B.sides) {
+      const r = split(cur, l.n, l.d);
+      if (r.on) {
+        if (dot(l.n, n) > 0 && keep) { outside.push(cur); return outside; }
+        continue;                       // touching another brush (or repeated): counts as inside this plane
+      }
+      if (r.front) outside.push(r.front);
+      if (!r.back) return outside;
+      cur = r.back;
+    }
+    return outside;                     // what is left in cur is inside B: it is discarded
+  }
+  const faces = [];                      // {w, n, d, side}
+  solids.forEach((A, ia) => {
+    for (const c of A.faces) {
+      const side = A.sides[c.plane];
+      let parts = [c.w];
+      solids.forEach((B, ib) => {
+        if (ib === ia || !overlap(A, B)) return;
+        const fresh = [];
+        for (const w of parts) fresh.push(...outsideOf(w, side.n, B, ib > ia));
+        parts = fresh;
+      });
+      for (const w of parts) if (area(w) > 0.05) faces.push({ w, n: side.n, d: side.d, side });
+    }
+  });
+
+  // ---------- unique planes
+  const planes = [];
+  const planeIndex = new Map();
+  function plane(n, d) {
+    // stored with the "positive" normal so that a plane and its opposite are the same one
+    let s = 1;
+    const ax = [0, 1, 2].reduce((m, k) => Math.abs(n[k]) > Math.abs(n[m]) ? k : m, 0);
+    if (n[ax] < 0) s = -1;
+    const pn = mul(n, s), pd = d * s;
+    const key = pn.map(x => Math.round(x * 1e4)).join(',') + ',' + Math.round(pd * 100);
+    let i = planeIndex.get(key);
+    if (i === undefined) { i = planes.length; planes.push({ n: pn, d: pd }); planeIndex.set(key, i); }
+    return [i, s];
+  }
+  for (const c of faces) { const [i, s] = plane(c.n, c.d); c.p = i; c.s = s; }
+
+  // ---------- 2. BSP with the planes of the faces
+  const nodes = [];                      // {p, front, back}: children >= 0 node, < 0 leaf -(i+1)
+  const leaves = [];                     // {path: [{n, d}, ...] with the normal pointing outwards}
+  function choose(list) {
+    const seen = new Set();
+    let best = -1, bp = Infinity;
+    for (const c of list) {
+      if (seen.has(c.p)) continue;
+      seen.add(c.p);
+      const P = planes[c.p];
+      let f = 0, b = 0, s = 0;
+      for (const o of list) {
+        if (o.p === c.p) continue;
+        let fo = 0, bo = 0;
+        for (const q of o.w) { const x = dot(P.n, q) - P.d; if (x > EPS) fo++; else if (x < -EPS) bo++; }
+        if (fo && bo) s++; else if (fo) f++; else if (bo) b++;
+      }
+      const axial = P.n.some(x => Math.abs(x) > 0.9999) ? 0 : 4;
+      const score = s * 5 + Math.abs(f - b) + axial;
+      if (score < bp) { bp = score; best = c.p; }
+    }
+    return best;
+  }
+  function build(list, trail) {
+    if (!list.length) { leaves.push({ trail }); return -leaves.length; }
+    const p = choose(list);
+    const P = planes[p];
+    const F = [], B = [];
+    for (const c of list) {
+      if (c.p === p) continue;
+      const r = split(c.w, P.n, P.d);
+      if (r.on) continue;
+      if (r.front) F.push(r.front === c.w ? c : { ...c, w: r.front });
+      if (r.back) B.push(r.back === c.w ? c : { ...c, w: r.back });
+    }
+    const i = nodes.length;
+    nodes.push({ p, front: 0, back: 0 });
+    nodes[i].front = build(F, trail.concat([{ n: mul(P.n, -1), d: -P.d }]));
+    nodes[i].back = build(B, trail.concat([{ n: P.n, d: P.d }]));
+    return i;
+  }
+  const root = build(faces, []);
+  if (root < 0) throw new Error('the map has no visible faces');
+
+  // world bounds (with a margin): the leaves that touch the box are outside the map
+  const tmin = [0, 1, 2].map(k => Math.min(...brushes.map(b => b.min[k])) - 64);
+  const tmax = [0, 1, 2].map(k => Math.max(...brushes.map(b => b.max[k])) + 64);
+  const bounds = [
+    { n: [1, 0, 0], d: tmax[0] }, { n: [-1, 0, 0], d: -tmin[0] }, { n: [0, 1, 0], d: tmax[1] },
+    { n: [0, -1, 0], d: -tmin[1] }, { n: [0, 0, 1], d: tmax[2] }, { n: [0, 0, -1], d: -tmin[2] },
+  ];
+  const insideBrush = (p) => solids.some(b => b.sides.every(l => dot(l.n, p) - l.d <= EPS));
+  for (const h of leaves) {
+    const pl = h.trail.concat(bounds.map(c => ({ ...c, bound: true })));
+    const cs = polyhedron(pl);
+    h.faces = cs.map(c => ({ w: c.w, n: pl[c.plane].n, bound: !!pl[c.plane].bound }));
+    if (!cs.length) { h.solid = true; continue; }
+    const pts = cs.flatMap(c => c.w);
+    h.center = center(pts);
+    h.min = [0, 1, 2].map(k => Math.min(...pts.map(p => p[k])));
+    h.max = [0, 1, 2].map(k => Math.max(...pts.map(p => p[k])));
+    h.solid = insideBrush(h.center);
+    h.edge = h.faces.some(c => c.bound);
+  }
+
+  function leafOf(p) {
+    let n = root;
+    while (n >= 0) { const N = nodes[n], P = planes[N.p]; n = dot(P.n, p) - P.d >= 0 ? N.front : N.back; }
+    return -n - 1;
+  }
+  // true if the segment p-q touches a solid leaf
+  function hits(n, p, q) {
+    if (n < 0) return leaves[-n - 1].solid;
+    const N = nodes[n], P = planes[N.p];
+    const a = dot(P.n, p) - P.d, b = dot(P.n, q) - P.d;
+    if (a >= 0 && b >= 0) return hits(N.front, p, q);
+    if (a < 0 && b < 0) return hits(N.back, p, q);
+    const t = a / (a - b);
+    const m = [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t];
+    return a >= 0 ? (hits(N.front, p, m) || hits(N.back, m, q)) : (hits(N.back, p, m) || hits(N.front, m, q));
+  }
+
+  // ---------- 3. portals: each face of an empty leaf is pushed down the tree to the leaves on the other side
+  leaves.forEach((h, ih) => { h.portals = []; h.id = ih; });
+  function pushDown(n, w, nOut, from) {
+    if (n < 0) {
+      const ih = -n - 1;
+      if (ih !== from && !leaves[ih].solid) leaves[from].portals.push({ w, to: ih });
+      return;
+    }
+    const N = nodes[n], P = planes[N.p];
+    const r = split(w, P.n, P.d, 0.1);
+    if (r.on) { pushDown(dot(P.n, nOut) > 0 ? N.front : N.back, w, nOut, from); return; }
+    if (r.front) pushDown(N.front, r.front, nOut, from);
+    if (r.back) pushDown(N.back, r.back, nOut, from);
+  }
+  leaves.forEach((h, ih) => {
+    if (h.solid) return;
+    for (const c of h.faces) if (!c.bound) pushDown(root, c.w, c.n, ih);
+  });
+
+  // flood from the point entities (the player, the lights, the items)
+  const points = ents.filter(e => !e.brushes.length && e.keys.origin);
+  const origin = (e) => e.keys.origin.trim().split(/\s+/).map(Number);
+  const start = points.find(e => /^info_player_start$/.test(e.keys.classname)) || points[0];
+  if (!start) throw new Error('the map has no info_player_start');
+  const reached = new Uint8Array(leaves.length);
+  const stack = [];
+  for (const e of points) {
+    const ih = leafOf(origin(e));
+    if (!leaves[ih].solid && !reached[ih]) { reached[ih] = 1; stack.push(ih); }
+  }
+  while (stack.length) {
+    const ih = stack.pop();
+    for (const p of leaves[ih].portals) if (!reached[p.to]) { reached[p.to] = 1; stack.push(p.to); }
+  }
+  let leak = leaves.findIndex((h, i) => reached[i] && h.edge);
+  if (leak >= 0) {
+    const c = leaves[leak].center.map(Math.round);
+    warnings.push(`the map has a leak (an opening to the outside) near (${c.join(' ')}): outer faces are not discarded`);
+    leaves.forEach((h, i) => { if (!h.solid) reached[i] = 1; });
+  }
+  leaves.forEach((h, i) => { h.inside = !h.solid && !!reached[i] && (leak >= 0 || !h.edge); });
+
+  // ---------- 4. zones: neighboring leaves inside the same cell of ZONE units
+  const zoneOf = new Int32Array(leaves.length).fill(-1);
+  const zones = [];
+  const cellOf = (h) => h.center.map(x => Math.floor(x / ZONE)).join(',');
+  leaves.forEach((h, ih) => {
+    if (!h.inside || zoneOf[ih] >= 0) return;
+    const z = zones.length, c = cellOf(h);
+    zones.push({ leaves: [], portals: [] });
+    zoneOf[ih] = z;
+    const queue = [ih];
+    while (queue.length) {
+      const a = queue.pop();
+      zones[z].leaves.push(a);
+      for (const p of leaves[a].portals) {
+        const b = p.to;
+        if (leaves[b].inside && zoneOf[b] < 0 && cellOf(leaves[b]) === c) { zoneOf[b] = z; queue.push(b); }
+      }
+    }
+  });
+  for (const z of zones) for (const ih of z.leaves) for (const p of leaves[ih].portals) {
+    if (zoneOf[p.to] >= 0 && zoneOf[p.to] !== zoneOf[ih]) z.portals.push(p);
+  }
+
+  // ---------- 5. PVS by sampling: rays between points of the boundary portals of each pair of zones
+  let seed = 12345;
+  const random = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+  function pointsOf(z) {
+    // points spread by area over the portals, slightly inside each one
+    const pts = [];
+    for (const p of z.portals) {
+      const c = center(p.w);
+      const w = p.w.map(q => add(c, mul(sub(q, c), 0.95)));
+      pts.push(c);
+      for (const q of w) pts.push(q);
+      const a = area(w);
+      const n = Math.min(40, Math.ceil(a / 256));
+      for (let k = 0; k < n; k++) {
+        const i = 1 + Math.floor(random() * (w.length - 2));
+        let u = random(), v = random();
+        if (u + v > 1) { u = 1 - u; v = 1 - v; }
+        pts.push(add(w[0], add(mul(sub(w[i], w[0]), u), mul(sub(w[i + 1], w[0]), v))));
+      }
+    }
+    return pts;
+  }
+  const zpts = zones.map(pointsOf);
+  const neighbors = zones.map((z, i) => new Set(z.portals.map(p => zoneOf[p.to])));
+  const pvs = zones.map((z, i) => new Set([i]));
+  for (let a = 0; a < zones.length; a++) {
+    for (let b = a + 1; b < zones.length; b++) {
+      let sees = neighbors[a].has(b);
+      const A = zpts[a], B = zpts[b];
+      if (!sees && A.length && B.length) {
+        // first the portal centers against all of them, then random pairs
+        for (let k = 0; k < SAMPLES && !sees; k++) {
+          const p = A[k < A.length ? k : Math.floor(random() * A.length)];
+          const q = B[Math.floor(random() * B.length)];
+          if (!hits(root, p, q)) sees = true;
+        }
+      }
+      if (sees) { pvs[a].add(b); pvs[b].add(a); }
+    }
+  }
+
+  // ---------- 6. visible faces in pieces of one texture cell and of the light grid, with their light
+  const lights = points.filter(e => /^light/.test(e.keys.classname)).map(e => ({
+    p: origin(e), v: e.keys.light !== undefined ? Number(e.keys.light) : 300,
+  }));
+  function lightAt(p, n) {
+    let total = minLight;
+    for (const L of lights) {
+      const d = sub(L.p, p), dist = len(d);
+      if (dist < 1) { total += L.v; continue; }
+      const cosa = dot(n, d) / dist;
+      if (cosa <= 0) continue;
+      const contrib = (L.v - dist) * (0.5 + 0.5 * cosa);
+      if (contrib <= 0) continue;
+      if (hits(root, p, L.p)) continue;
+      total += contrib;
+    }
+    return total;
+  }
+  const texIndex = new Map(names.map((s, i) => [s.toLowerCase(), i]));
+  const unknown = new Set();
+  const meshes = new Map();            // "zone,level" -> {tris: [], uv: []}
+  const zoneBox = zones.map(z => {
+    const ms = z.leaves.map(i => leaves[i]);
+    return { min: [0, 1, 2].map(k => Math.min(...ms.map(h => h.min[k]))), max: [0, 1, 2].map(k => Math.max(...ms.map(h => h.max[k]))) };
+  });
+  let triTotal = 0;
+  const levels = [];
+  for (let i = 0; i < NLEV; i++) levels.push(+((i + 1) / NLEV).toFixed(3));
+  // when going to the console: Quake's (x, y, z) (z up) -> (x, z, y) (y up, left-handed)
+  const conv = (p) => [p[0], p[2], p[1]];
+  for (const c of faces) {
+    const tex = c.side.tex.toLowerCase();
+    if (tex === 'skip' || tex === 'clip') continue;
+    const glows = tex.startsWith('*');
+    let ti = texIndex.get(tex);
+    if (ti === undefined) { ti = 0; unknown.add(c.side.tex); }
+    const E = textureAxes(c.side);
+    const ls = len(E.s), lt = len(E.t);
+    if (ls < 1e-9 || lt < 1e-9) continue;
+    const stepS = Math.min(LSTEP, cw), stepT = Math.min(LSTEP, ch);
+    // cut into strips of s and then of t
+    const cut = (ws, axis, off, step, lv) => {
+      const out = [];
+      for (const w of ws) {
+        const vals = w.map(p => dot(axis, p) + off);
+        const k0 = Math.floor(Math.min(...vals) / step + 1e-6) + 1, k1 = Math.ceil(Math.max(...vals) / step - 1e-6) - 1;
+        let rest = w;
+        for (let k = k0; k <= k1 && rest; k++) {
+          const r = split(rest, mul(axis, 1 / lv), (k * step - off) / lv, 1e-4);
+          if (r.on) break;
+          if (r.back) out.push(r.back);
+          rest = r.front;
+        }
+        if (rest) out.push(rest);
+      }
+      return out;
+    };
+    const cx = (ti % columns) * cw, cy = Math.floor(ti / columns) * ch;
+    const N = conv(c.n);
+    // data of a piece: zone and light level (null if it is hidden or on the outer side)
+    const pieceData = (w) => {
+      if (area(w) < 0.01) return null;
+      const m = center(w);
+      const ih = leafOf(add(m, mul(c.n, 1)));
+      if (!leaves[ih].inside) return null;
+      let k = 1;
+      if (!glows) {
+        // light: average of the center and of 4 points towards the vertices
+        let sum = 0, nm = 0;
+        const samples = [m, ...w.slice(0, 4).map(q => add(m, mul(sub(q, m), 0.6)))];
+        for (const q of samples) { sum += lightAt(add(q, mul(c.n, 1)), c.n); nm++; }
+        k = Math.min(1, sum / nm / 200);
+      }
+      return { z: zoneOf[ih], level: Math.max(0, Math.min(NLEV - 1, Math.round(k * NLEV) - 1)) };
+    };
+    const emit = (w, d, ts, tt) => {
+      const uvOf = (p) => {
+        let u = dot(E.s, p) + E.so - ts * cw, v = dot(E.t, p) + E.to - tt * ch;
+        u = Math.max(0.05, Math.min(cw - 0.05, u)); v = Math.max(0.05, Math.min(ch - 0.05, v));
+        return [cx + u, cy + v];
+      };
+      const key = d.z + ',' + d.level;
+      let M = meshes.get(key);
+      if (!M) { M = { z: d.z, level: d.level, tris: [], uv: [] }; meshes.set(key, M); }
+      for (let i = 1; i + 1 < w.length; i++) {
+        let a = w[0], b = w[i], e = w[i + 1];
+        const cr = cross(sub(conv(b), conv(a)), sub(conv(e), conv(a)));
+        if (len(cr) < 0.01) continue;            // degenerate triangle (collinear vertices)
+        // the console draws the face if (b - a) x (c - a) points towards the camera (towards the normal)
+        if (dot(cr, N) < 0) { const t = b; b = e; e = t; }
+        for (const q of [a, b, e]) { M.tris.push(...conv(q)); M.uv.push(...uvOf(q)); }
+        triTotal++;
+      }
+      const bz = zoneBox[d.z];
+      for (const q of w) for (let k2 = 0; k2 < 3; k2++) { bz.min[k2] = Math.min(bz.min[k2], q[k2]); bz.max[k2] = Math.max(bz.max[k2], q[k2]); }
+    };
+    // first it is cut into texture cells; each cell, on the light grid. If all the pieces of a
+    // cell end up with the same light, the cell goes whole (2 triangles instead of 8)
+    for (const tw of cut(cut([c.w], E.s, E.so, cw, ls), E.t, E.to, ch, lt)) {
+      if (area(tw) < 0.01) continue;
+      const m = center(tw);
+      const ts = Math.floor((dot(E.s, m) + E.so) / cw), tt = Math.floor((dot(E.t, m) + E.to) / ch);
+      const subs = (stepS < cw || stepT < ch) ? cut(cut([tw], E.s, E.so, stepS, ls), E.t, E.to, stepT, lt) : [tw];
+      const ds = subs.map(pieceData);
+      const d0 = ds.find(d => d);
+      if (!d0) continue;
+      if (ds.every(d => d && d.z === d0.z && d.level === d0.level)) emit(tw, d0, ts, tt);
+      else subs.forEach((w, i) => { if (ds[i]) emit(w, ds[i], ts, tt); });
+    }
+  }
+  for (const t of unknown) warnings.push(`texture '${t}' has no cell in "textures": the first one is used`);
+  // meshes of up to 20,000 triangles
+  const meshList = [];
+  for (const M of [...meshes.values()].sort((a, b) => a.z - b.z || a.level - b.level)) {
+    const n = M.tris.length / 9;
+    for (let i = 0; i < n; i += 20000) {
+      meshList.push({ z: M.z, level: M.level, tris: M.tris.slice(i * 9, (i + 20000) * 9), uv: M.uv.slice(i * 6, (i + 20000) * 6) });
+    }
+  }
+  if (meshList.length > 400) warnings.push(`the map needs ${meshList.length} meshes (the console allows 512): consider raising "zone" or lowering "levels"`);
+
+  // ---------- output
+  const leafZone = leaves.map((h, i) => h.inside ? zoneOf[i] + 1 : 0);
+  const nodesOut = [];
+  for (const N of nodes) {
+    const P = planes[N.p], n = conv(P.n);
+    nodesOut.push(n[0], n[1], n[2], P.d, N.front >= 0 ? N.front + 1 : N.front, N.back >= 0 ? N.back + 1 : N.back);
+  }
+  // brushes for collisions, with bevel (box) planes so that box collision is exact at the corners
+  const brushOut = brushes.map(b => {
+    const pl = b.sides.map(l => [l.n, l.d]);
+    const axes = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+    axes.forEach((e, i) => {
+      const d = i % 2 === 0 ? b.max[i >> 1] : -b.min[i >> 1];
+      if (!pl.some(([n, dd]) => dot(n, e) > 0.9999 && Math.abs(dd - d) < EPS)) pl.push([e, d]);
+    });
+    const mn = conv(b.min), mx = conv(b.max);
+    const out = [mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]];
+    for (const [n, d] of pl) out.push(...conv(n), d);
+    // brushes whose top face is special (*lava...) carry its name, for world:touching()
+    const top = b.sides.reduce((m, l) => l.n[2] > m.n[2] ? l : m, b.sides[0]);
+    return { out, tex: top.tex.startsWith('*') ? top.tex : null };
+  });
+  const entOut = points.map(e => {
+    const o = conv(origin(e));
+    const r = { class: e.keys.classname, x: o[0], y: o[1], z: o[2] };
+    for (const [k, v] of Object.entries(e.keys)) if (k !== 'classname' && k !== 'origin') r[k] = v;
+    return r;
+  });
+  const num = (x) => {
+    const r = Math.round(x * 1000) / 1000;
+    return Object.is(r, -0) ? '0' : String(r);
+  };
+  const list = (a) => a.map(num).join(',');
+  const luaStr = (s) => '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n') + '"';
+  let s = `-- Generated by tools/map.js: do not edit by hand (it is regenerated from the .map)\n`;
+  s += `return {\n`;
+  s += `scale = ${scale}, atlas = ${luaStr(K.atlas || 'textures')}, aw = ${aw}, ah = ${ah},\n`;
+  s += `levels = {${levels.join(',')}},\n`;
+  s += `nodes = {${list(nodesOut)}},\n`;
+  s += `leaves = {${leafZone.join(',')}},\n`;
+  s += `zones = {\n${zones.map((z, i) => {
+    const b = zoneBox[i], mn = conv(b.min), mx = conv(b.max);
+    return `{${list([...mn, ...mx])}, pvs = {${[...pvs[i]].sort((x, y) => x - y).map(x => x + 1).join(',')}}}`;
+  }).join(',\n')}},\n`;
+  s += `meshes = {\n${meshList.map(M => `{${M.z + 1}, ${M.level + 1}, function() return {${list(M.tris)}}, {${list(M.uv)}} end}`).join(',\n')}},\n`;
+  s += `brushes = {\n${brushOut.map(b => `{${list(b.out)}${b.tex ? ', tex = ' + luaStr(b.tex) : ''}}`).join(',\n')}},\n`;
+  s += `entities = {\n${entOut.map(e => '{' + Object.entries(e).map(([k, v]) =>
+    `${/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? k : '[' + luaStr(k) + ']'} = ${typeof v === 'number' ? num(v) : luaStr(v)}`).join(', ') + '}').join(',\n')}},\n`;
+  s += `}\n`;
+  const pvsAvg = zones.length ? pvs.reduce((a, p) => a + p.size, 0) / zones.length : 0;
+  const info = {
+    brushes: brushes.length, faces: faces.length, nodes: nodes.length, leaves: leaves.length,
+    zones: zones.length, pvs: +pvsAvg.toFixed(1), meshes: meshList.length, triangles: triTotal, lights: lights.length,
+  };
+  return { lua: s, info, warnings };
+}
+
+module.exports = { compile, parseMap };
+
+if (require.main === module) {
+  const args = process.argv.slice(2);
+  const arg = (name) => { const i = args.indexOf(name); if (i < 0) return null; const v = args[i + 1]; args.splice(i, 2); return v; };
+  const output = arg('-o'), samples = arg('--samples');
+  const file = args[0];
+  if (!file) { console.log('Usage: node tools/map.js level.map [-o out.lua] [--samples N]'); process.exit(1); }
+  const t0 = Date.now();
+  try {
+    const r = compile(fs.readFileSync(file, 'utf8'), { samples: samples ? Number(samples) : undefined });
+    for (const a of r.warnings) console.warn('WARNING: ' + a);
+    const out = output || path.join(path.dirname(file), 'map.lua');
+    fs.writeFileSync(out, r.lua);
+    const i = r.info;
+    console.log(`OK  ${path.relative(process.cwd(), out)}  ${i.brushes} brushes, ${i.faces} faces, ${i.nodes} nodes, ${i.leaves} leaves, ` +
+      `${i.zones} zones (PVS ${i.pvs} on average), ${i.meshes} meshes, ${i.triangles} triangles, ${i.lights} lights, ` +
+      `${(r.lua.length / 1024).toFixed(0)} KB, ${Date.now() - t0} ms`);
+  } catch (e) {
+    console.error('ERROR: ' + e.message);
+    process.exit(1);
+  }
+}

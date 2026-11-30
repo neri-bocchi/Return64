@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Return64 Native</title>
+<style>
+  :root { --bg: #0b0d12; --panel: #151923; --border: #262c3a; --text: #d8dde8; --dim: #7d8699; --accent: #ffcc33; --error: #ff6b6b; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, sans-serif; min-height: 100vh;
+    display: flex; flex-direction: column; align-items: center; padding: 16px; gap: 12px; }
+  header { width: 100%; max-width: 960px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+  h1 { font-size: 18px; margin: 0; letter-spacing: .04em; }
+  h1 span { color: var(--accent); }
+  .stats { color: var(--dim); font-variant-numeric: tabular-nums; margin-left: auto; }
+  .stats b { color: var(--text); font-weight: 600; }
+  .slow { color: var(--error) !important; }
+  .bar { width: 100%; max-width: 960px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  select, button, label.button { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 10px; font: inherit; cursor: pointer; }
+  button:hover, label.button:hover, select:hover { border-color: var(--accent); }
+  #screen { width: 100%; max-width: 960px; aspect-ratio: 4 / 3; background: #000; image-rendering: pixelated;
+    border: 1px solid var(--border); border-radius: 4px; outline: none; display: block; }
+  #screen:focus { border-color: var(--accent); }
+  .help { width: 100%; max-width: 960px; color: var(--dim); font-size: 13px; }
+  .help kbd { background: var(--panel); border: 1px solid var(--border); border-radius: 3px; padding: 0 4px; color: var(--text); font-size: 12px; }
+  #log { width: 100%; max-width: 960px; max-height: 120px; overflow: auto; margin: 0; padding: 8px; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 4px; font: 12px/1.4 ui-monospace, monospace; white-space: pre-wrap; }
+  #log:empty { display: none; }
+  #log .err { color: var(--error); }
+  .loading { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(11, 13, 18, .85); font-size: 16px; }
+  .loading[hidden] { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>RETURN<span>64</span> NATIVE <small style="color:var(--dim);font-weight:400">· WebAssembly</small></h1>
+  <div class="stats" id="stats">loading…</div>
+</header>
+<div class="bar">
+  <select id="list" aria-label="Cartridge">
+    <option value="cartridges/01_hello.r64">Hello 3D</option>
+    <option value="cartridges/02_tunnel.r64">Star Tunnel</option>
+    <option value="cartridges/03_forest.r64">Gem Forest</option>
+    <option value="cartridges/04_platforms.r64">Platforms</option>
+    <option value="cartridges/05_dungeon.r64">Dungeon 64</option>
+    <option value="cartridges/06_bounce.r64">Bounce</option>
+    <option value="cartridges/07_road.r64">Sun Road</option>
+  </select>
+  <label class="button">Open cartridge…<input type="file" id="file" accept=".r64,.lua" hidden></label>
+  <button id="restart">Restart</button>
+  <button id="sound">🔇 Sound</button>
+  <button id="fullscreen">Fullscreen</button>
+</div>
+<canvas id="screen" width="640" height="480" tabindex="0"></canvas>
+<div class="help">
+  The native console compiled to WebAssembly: official Lua 5.3, R64 CPU at 12 MHz, 16 MB of RAM and 64 MB of VRAM. Runs v4 (R64 ASM) and v3 cartridges.
+  &nbsp;<kbd>Arrows</kbd>/<kbd>WASD</kbd> move · <kbd>Z</kbd>/<kbd>Space</kbd> A · <kbd>X</kbd> B · <kbd>C</kbd> X · <kbd>V</kbd> Y ·
+  <kbd>Enter</kbd> START · USB joysticks: players 1 to 4. You can also drop a .r64 onto the page.
+</div>
+<pre id="log"></pre>
+<div class="loading" id="loading">Loading the console…</div>
+
+<script src="r64n.js"></script>
+<script>
+(async () => {
+  const $ = id => document.getElementById(id);
+  const canvas = $('screen'), ctx = canvas.getContext('2d', { alpha: false }), logEl = $('log');
+  const log = (s, err) => {
+    const l = document.createElement('div');
+    l.textContent = s.replace(/\n$/, '');
+    if (err) l.className = 'err';
+    logEl.appendChild(l);
+    while (logEl.childNodes.length > 200) logEl.removeChild(logEl.firstChild);
+    logEl.scrollTop = logEl.scrollHeight;
+  };
+
+  const M = await R64Native({ onPrint: s => log(s) });
+  const cstr = s => M.stringToNewUTF8(s);
+  const call = (fn, ...strs) => { const ps = strs.map(cstr); try { return fn(...ps); } finally { ps.forEach(p => M._free(p)); } };
+  $('loading').hidden = true;
+
+  // ---------------- cartridges and saves ----------------
+  let current = null, running = false, saveFile = '', saveKey = '', lastSave = '';
+  M.FS.mkdir('/save');
+  const b64 = u8 => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
+  const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  function persist() {
+    if (!saveFile) return;
+    try {
+      const data = b64(M.FS.readFile(saveFile));
+      if (data !== lastSave) { localStorage.setItem(saveKey, data); lastSave = data; }
+    } catch (e) { /* nothing saved yet */ }
+  }
+  function load(name, bytes) {
+    persist();
+    current = { name, bytes };
+    const ext = /\.lua$/i.test(name) ? '.lua' : '.r64';
+    const path = '/cartridge' + ext;
+    M.FS.writeFile(path, bytes);
+    const base = name.replace(/^.*\//, '');
+    saveKey = 'r64native:' + base;
+    saveFile = '/save/' + saveKey.replace(/[^\w.-]/g, '_') + '.sav';
+    lastSave = '';
+    try {
+      // backward compatibility: saves from v0.2 were stored under the 'r64nativo:' prefix
+      const s = localStorage.getItem(saveKey) || localStorage.getItem('r64nativo:' + base);
+      if (s) { M.FS.writeFile(saveFile, unb64(s)); lastSave = localStorage.getItem(saveKey) ? s : ''; }
+    } catch (e) {}
+    logEl.textContent = '';
+    const r = call(M._r64w_load, path, saveFile);
+    if (r < 0) { running = false; log('Could not load ' + name + ': ' + M.UTF8ToString(M._r64w_message()), true); return; }
+    const w = M._r64w_width(), h = M._r64w_height();
+    canvas.width = w; canvas.height = h; canvas.style.aspectRatio = w + ' / ' + h;
+    document.title = M.UTF8ToString(M._r64w_title()) + ' - Return64 Native';
+    log(`▶ "${M.UTF8ToString(M._r64w_title())}" (cartridge v${M._r64w_cart_version()}, ${w}x${h})`);
+    const m = M.UTF8ToString(M._r64w_message());
+    if (m) log(m, true);
+    step = 1000 / M._r64w_fps(); acc = 0; last = performance.now();
+    running = true;
+    draw();
+    canvas.focus();
+  }
+  async function loadUrl(url) {
+    try {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      load(url, new Uint8Array(await r.arrayBuffer()));
+    } catch (e) { log('Could not open ' + url + ': ' + e.message, true); }
+  }
+  setInterval(persist, 2000);
+  addEventListener('pagehide', persist);
+
+  // ---------------- input ----------------
+  const BUTTON = { ArrowLeft: 0, KeyA: 0, ArrowRight: 1, KeyD: 1, ArrowUp: 2, KeyW: 2, ArrowDown: 3, KeyS: 3, KeyZ: 4, KeyJ: 4, Space: 4,
+    KeyX: 5, KeyK: 5, KeyC: 6, KeyU: 6, KeyV: 7, KeyI: 7, Enter: 8, KeyP: 8 };
+  const NAMES = { Space: 'space', Enter: 'enter', NumpadEnter: 'enter', Tab: 'tab', Backspace: 'backspace', Delete: 'delete',
+    Escape: 'escape', ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', ShiftLeft: 'shift',
+    ShiftRight: 'shift', ControlLeft: 'ctrl', ControlRight: 'ctrl', AltLeft: 'alt', AltRight: 'alt', Comma: ',', Period: '.', Minus: '-' };
+  const KEY = new Map();
+  for (let i = 0; i < 64; i++) KEY.set(M.UTF8ToString(M._r64w_key_name(i)), i);
+  const keyOf = code => {
+    let n = NAMES[code];
+    if (!n) { const m = /^(?:Key([A-Z])|Digit([0-9])|(F[0-9]{1,2}))$/.exec(code); if (m) n = (m[1] || m[2] || m[3]).toLowerCase(); }
+    const i = KEY.get(n);
+    return i === undefined ? -1 : i;
+  };
+  // what is pressed: current state + what was touched since the last frame (a very short tap still counts)
+  let buttons = 0, tapped = 0;
+  const keys = new Uint8Array(64), tappedKeys = new Uint8Array(64);
+  canvas.addEventListener('keydown', e => {
+    if (e.ctrlKey || e.metaKey) return;
+    const b = BUTTON[e.code], k = keyOf(e.code);
+    if (b !== undefined) { buttons |= 1 << b; tapped |= 1 << b; }
+    if (k >= 0) { keys[k] = 1; tappedKeys[k] = 1; }
+    if ([...e.key].length === 1) call(M._r64w_type, e.key);
+    if (b !== undefined || k >= 0) e.preventDefault();
+    audioStart();
+  });
+  canvas.addEventListener('keyup', e => {
+    const b = BUTTON[e.code], k = keyOf(e.code);
+    if (b !== undefined) buttons &= ~(1 << b);
+    if (k >= 0) keys[k] = 0;
+  });
+  canvas.addEventListener('blur', () => { buttons = 0; keys.fill(0); });
+  canvas.addEventListener('pointerdown', () => { canvas.focus(); audioStart(); });
+  function input() {
+    const pads = [0, 0, 0, 0];
+    let n = 0;
+    for (const gp of (navigator.getGamepads ? navigator.getGamepads() : [])) {
+      if (!gp || n >= 4) continue;
+      const B = i => gp.buttons[i] && gp.buttons[i].pressed, ax = gp.axes[0] || 0, ay = gp.axes[1] || 0;
+      pads[n++] = (B(14) || ax < -0.4 ? 1 : 0) | (B(15) || ax > 0.4 ? 2 : 0) | (B(12) || ay < -0.4 ? 4 : 0) | (B(13) || ay > 0.4 ? 8 : 0) |
+        (B(0) ? 16 : 0) | (B(1) ? 32 : 0) | (B(2) ? 64 : 0) | (B(3) ? 128 : 0) | (B(9) ? 256 : 0);
+    }
+    pads[0] |= buttons | tapped;             // the keyboard is player 1
+    tapped = 0;
+    for (let p = 0; p < 4; p++) M._r64w_buttons(p, pads[p]);
+    M._r64w_pads(n);
+    let lo = 0, hi = 0;
+    for (let i = 0; i < 32; i++) { if (keys[i] || tappedKeys[i]) lo |= 1 << i; if (keys[i + 32] || tappedKeys[i + 32]) hi |= 1 << i; }
+    tappedKeys.fill(0);
+    M._r64w_keys(lo >>> 0, hi >>> 0);
+  }
+
+  // ---------------- sound (the console's synthesizer) ----------------
+  let actx = null, muted = false;
+  function audioStart() {
+    if (actx || muted) { if (actx && actx.state === 'suspended') actx.resume(); return; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    actx = new AC();
+    M._r64w_audio_rate(actx.sampleRate);
+    const N = 1024, buf = M._malloc(N * 4), node = actx.createScriptProcessor(N, 0, 1);
+    node.onaudioprocess = e => {
+      const out = e.outputBuffer.getChannelData(0);
+      M._r64w_audio(buf, out.length);
+      out.set(M.HEAPF32.subarray(buf >> 2, (buf >> 2) + out.length));
+    };
+    node.connect(actx.destination);
+    $('sound').textContent = '🔊 Sound';
+  }
+  $('sound').onclick = () => {
+    if (!actx) { muted = false; audioStart(); return; }
+    muted = !muted;
+    if (muted) actx.suspend(); else actx.resume();
+    $('sound').textContent = muted ? '🔇 Sound' : '🔊 Sound';
+  };
+
+  // ---------------- loop: frames at a fixed rate ----------------
+  let step = 1000 / 60, acc = 0, last = performance.now(), images = 0, cycles = 0, cycleCount = 0, slow = false, statT = last;
+  function draw() {
+    const ptr = M._r64w_fb();
+    if (!ptr) return;
+    const w = M._r64w_width(), h = M._r64w_height();
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(M.HEAPU8.buffer, ptr, w * h * 4).slice(), w, h), 0, 0);
+  }
+  function loop(now) {
+    requestAnimationFrame(loop);
+    if (!running) return;
+    acc += Math.min(now - last, 250);
+    last = now;
+    let fresh = false, steps = 0;
+    while (acc >= step && steps < 4) {
+      input();
+      const r = M._r64w_frame();
+      if (r === 1) { fresh = true; images++; cycles += M._r64w_cycles(); cycleCount++; }
+      if (M._r64w_slow()) slow = true;
+      if (r < 0) { running = false; break; }
+      acc -= step; steps++;
+    }
+    if (fresh || !running) draw();
+    if (!running) { const m = M.UTF8ToString(M._r64w_message()); if (m) log(m, true); }
+    if (now - statT >= 1000) {
+      const fps = Math.round(images * 1000 / (now - statT)), budget = M._r64w_budget() || 1;
+      const cpu = cycleCount ? (100 * cycles / cycleCount / budget) : 0;
+      M._r64w_set_fps(fps);
+      $('stats').innerHTML = `<b>${fps}</b> fps · CPU <b${slow ? ' class="slow"' : ''}>${cpu.toFixed(1)}%</b> of 12 MHz · GPU <b>${(100 * M._r64w_tris() / M._r64w_tris_budget()).toFixed(0)}%</b> of 100k triangles · RAM <b>${(M._r64w_memory() / 1048576).toFixed(1)}</b> of 16 MB · VRAM <b>${(M._r64w_vram() / 1048576).toFixed(1)}</b> of 64 MB`;
+      images = cycles = cycleCount = 0; slow = false; statT = now;
+    }
+  }
+  requestAnimationFrame(loop);
+
+  // ---------------- page controls ----------------
+  $('list').onchange = e => loadUrl(e.target.value);
+  $('restart').onclick = () => { if (current) load(current.name, current.bytes); };
+  $('fullscreen').onclick = () => (canvas.requestFullscreen ? canvas.requestFullscreen() : null);
+  $('file').onchange = async e => { const f = e.target.files[0]; e.target.value = ''; if (f) load(f.name, new Uint8Array(await f.arrayBuffer())); };
+  addEventListener('dragover', e => e.preventDefault());
+  addEventListener('drop', async e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) load(f.name, new Uint8Array(await f.arrayBuffer())); });
+
+  const requested = new URLSearchParams(location.search).get('rom') || 'cartridges/05_dungeon.r64';
+  const opt = [...$('list').options].find(o => o.value === requested);
+  if (opt) $('list').value = requested;
+  loadUrl(requested);
+})().catch(e => {
+  document.getElementById('loading').textContent = 'Could not start the console: ' + e.message;
+});
+</script>
+</body>
+</html>
