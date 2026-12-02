@@ -115,7 +115,7 @@ The instruction set, the encoding, every cost and every BIOS service are in [`na
 
 ## Examples
 
-[`examples/`](examples/) has 11 games, from a spinning cube to a Quake-style fortress, a racing game and a 3D
+[`examples/`](examples/) has 12 games, from a spinning cube to a Quake-style fortress, a racing game and a 3D
 platformer, each one showing a part of the console. Their descriptions, controls and how to build them are in
 [`examples/README.md`](examples/README.md).
 

@@ -28,6 +28,7 @@ examples/
 | 09 | **Fortress 64** | Quake-style world: BSP, PVS, baked colored and animated light, collisions (`-- include: bsp`) | 2.4 MB |
 | 10 | **Rolo Rush** | Fast 3D platformer with momentum physics: loops, banked turns, jumps | 42 KB |
 | 11 | **Sound Board** | Recorded `.wav` sounds: effects at any speed and a looping music track | 221 KB |
+| 12 | **Clay Studio** | Smooth shading (`glSmooth`): the same piece flat and smooth side by side, with a moving light | 6 KB |
 
 The controls of each game are at the top of its `.lua` file.
 
@@ -59,6 +60,10 @@ crest of a fast hill or the lip of a ramp throws him into the air, where he is a
 Everything (track, models, clouds and islands) is built with `glMkMesh` at startup, so the cartridge weighs 42 KB.
 
 **Sound Board** plays the `.wav` files of `11_sound/`, which are synthesized by `tools/sfx.js`.
+
+**Clay Studio** builds a torus, a lathe-turned vase and a lumpy blob with `glMkMesh` and shows each one (and the
+console's sphere, cylinder and cube) twice: flat on the left, `glSmooth(true)` on the right. The cube looks the
+same on both sides, because edges sharper than 60° stay hard.
 
 ## Playing them
 
