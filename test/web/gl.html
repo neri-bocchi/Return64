@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Return64 - WebGL vs software</title>
+<style>
+  body { font: 14px monospace; background: #111; color: #ddd; margin: 16px; }
+  table { border-collapse: collapse; margin-top: 8px; }
+  td, th { padding: 2px 10px; text-align: left; }
+  .ok { color: #6d6; } .bad { color: #f66; }
+  canvas { image-rendering: pixelated; width: 320px; margin: 4px; border: 1px solid #333; }
+</style>
+</head>
+<body>
+<h3>WebGL renderer against the software renderer</h3>
+<p>Each example runs the same frames (same inputs and random seed) in both renderers. A pixel differs if a channel
+changes by more than 8. The limits are the same as the native OpenGL test (1 %, 2 % for the fortress).
+Open it with <code>npm run serve</code>: <code>http://localhost:8064/test/web/gl.html</code>. <code>?frames=N</code>, <code>?only=05_dungeon</code>.</p>
+<div id="info"></div>
+<table id="out"><tr><th>example</th><th>different pixels</th><th>max diff</th><th>ms/frame sw</th><th>ms/frame gl</th><th></th></tr></table>
+<div id="shots"></div>
+<script src="../../src/api.js"></script>
+<script src="../../src/parser.js"></script>
+<script src="../../src/runtime.js"></script>
+<script src="../../src/compiler.js"></script>
+<script src="../../src/r64vm.js"></script>
+<script src="../../src/rom.js"></script>
+<script src="../../src/model.js"></script>
+<script src="../../src/sound.js"></script>
+<script src="../../src/font.js"></script>
+<script src="../../src/gpu.js"></script>
+<script src="../../src/glr.js"></script>
+<script src="../../src/io.js"></script>
+<script src="../../src/machine.js"></script>
+<script src="../../web/examples.js"></script>
+<script>
+(async function () {
+  const q = new URLSearchParams(location.search);
+  const FRAMES = parseInt(q.get('frames') || '120', 10), only = q.get('only');
+  const out = document.getElementById('out'), results = [];
+  const quiet = { onLog() {}, onWarn() {}, onError() {} };
+  document.getElementById('info').textContent = 'WebGL supported: ' + R64.GLR.supported();
+  // runs n frames like `r64 run --frames n`, with buttons pressed (bits) the whole time
+  // (update and draw every frame; the time includes waiting for the GPU at the end)
+  function run(m, bytes, buttons) {
+    m.load(bytes);
+    m.input.forced[0] = buttons;
+    const t0 = performance.now();
+    for (let i = 0; i < FRAMES; i++) { if (!m.step() || !m.render()) break; }
+    m.gpu.image();
+    return (performance.now() - t0) / FRAMES;
+  }
+  // a PNG of the server -> {name, w, h, rgba} (as the IDE reads them)
+  async function png(url, name) {
+    const bmp = await createImageBitmap(await (await fetch(url)).blob(), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+    const cv = document.createElement('canvas'); cv.width = bmp.width; cv.height = bmp.height;
+    const ctx = cv.getContext('2d'); ctx.drawImage(bmp, 0, 0);
+    return { name, w: bmp.width, h: bmp.height, rgba: new Uint8Array(ctx.getImageData(0, 0, bmp.width, bmp.height).data.buffer) };
+  }
+  const tests = (globalThis.R64_EXAMPLES || []).map(e => ({ name: e.name, rom: R64.romFromBase64(e.rom), buttons: 0 }));
+  // the shared alpha program and its reference image are compared too
+  try {
+    const src = await (await fetch('../alpha.lua')).text();
+    const images = [await png('../alpha/checker.png', 'checker'), await png('../alpha/glass.png', 'glass')];
+    tests.push({ name: 'alpha', rom: R64.encodeROM(R64.compile(src, { images })), buttons: 0 });
+    const smooth = await (await fetch('../smooth.lua')).text();
+    tests.push({ name: 'smooth', rom: R64.encodeROM(R64.compile(smooth, { images: [await png('../smooth/checker.png', 'checker')] })), buttons: 0 });
+  } catch (e) { /* not served */ }
+  for (const t of tests) {
+    if (only && t.name !== only) continue;
+    const logS = [], logG = [];   // what the game prints (pget included) must be the same too
+    const sw = new R64.Machine(Object.assign({}, quiet, { webgl: false, seed: 1, onLog: s => logS.push(s) }));
+    const gl = new R64.Machine(Object.assign({}, quiet, { webgl: true, seed: 1, onLog: s => logG.push(s) }));
+    const c1 = document.createElement('canvas'), c2 = document.createElement('canvas');
+    sw.attachCanvas(c1); gl.attachCanvas(c2);
+    let msS, msG, err = '';
+    try { msS = run(sw, t.rom, t.buttons); msG = run(gl, t.rom, t.buttons); } catch (e) { err = String(e); }
+    if (sw.error || gl.error) err = String(sw.error || gl.error);
+    if (!err && logS.join('\n') !== logG.join('\n')) err = 'print differs: ' + logS.join(' | ') + ' // ' + logG.join(' | ');
+    const a = sw.gpu.image(), b = gl.gpu.image();
+    let diff = 0, worst = 0;
+    const n = sw.gpu.w * sw.gpu.h;
+    for (let i = 0; i < n; i++) {
+      let d = 0;
+      for (let k = 0; k < 3; k++) d = Math.max(d, Math.abs(a[i * 4 + k] - b[i * 4 + k]));
+      if (d > 8) diff++;
+      if (d > worst) worst = d;
+    }
+    const pct = 100 * diff / n, limit = t.name === '09_fortress' ? 2 : 1;
+    const ok = !err && gl.gpu.hw && pct <= limit;
+    results.push({ name: t.name, pct, worst, ok, err, gl: !!gl.gpu.hw });
+    const tr = out.insertRow();
+    tr.innerHTML = `<td>${t.name}</td><td>${pct.toFixed(2)} %</td><td>${worst}</td><td>${msS ? msS.toFixed(2) : '-'}</td><td>${msG ? msG.toFixed(2) : '-'}</td>` +
+      `<td class="${ok ? 'ok' : 'bad'}">${ok ? 'ok' : err || (gl.gpu.hw ? 'differs' : 'no WebGL')}</td>`;
+    sw.present(); gl.present();
+    const shots = document.getElementById('shots');
+    const lab = document.createElement('div'); lab.textContent = t.name + ': software | WebGL';
+    shots.append(lab, c1, c2);
+    await new Promise(r => setTimeout(r, 0));
+  }
+  globalThis.glResults = results;
+  document.title = 'done ' + results.filter(r => r.ok).length + '/' + results.length;
+})();
+</script>
+</body>
+</html>

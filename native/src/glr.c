@@ -55,21 +55,21 @@
 #define MESH_SLOTS 2048
 #define TEX_SLOTS 1024
 
-/* mesh vertex: 40 bytes */
-typedef struct { float p[3]; int8_t n[4]; float cen[3]; float uv[2]; uint8_t col[4]; } Vtx;
+/* mesh vertex: 44 bytes (n: face normal; sn: smooth normal of the corner, for glSmooth) */
+typedef struct { float p[3]; int8_t n[4]; int8_t sn[4]; float cen[3]; float uv[2]; uint8_t col[4]; } Vtx;
 
-/* vertex of a batch of small meshes (already in the world, with the texture cell): 56 bytes */
-typedef struct { float p[3]; int8_t n[4]; float cen[3]; float uv[2]; uint8_t col[4]; float cell[4]; } BVtx;
+/* vertex of a batch of small meshes (already in the world, with the texture cell): 60 bytes */
+typedef struct { float p[3]; int8_t n[4]; int8_t sn[4]; float cen[3]; float uv[2]; uint8_t col[4]; float cell[4]; } BVtx;
 #define BATCH_MAX_TRIS 64      /* meshes of up to this many triangles are batched */
 #define BATCH_VERTS 49152      /* vertices per batch */
-typedef struct { float f[28]; const GpuImage *im; int tw, th; } BatchKey;
+typedef struct { float f[29]; const GpuImage *im; int tw, th; } BatchKey;
 
-typedef struct { const void *key; int n, cols; GLuint vbo; } MeshEnt;
+typedef struct { const void *key; int n, cols, sm; GLuint vbo; } MeshEnt;   /* sm: the buffer has the smooth normals */
 typedef struct { const void *key; int w, h; GLuint tex; } TexEnt;
 
 typedef struct {
   GLuint prog;
-  GLint aPos, aNrm, aCen, aUV, aCol, aCell;
+  GLint aPos, aNrm, aSN, aCen, aUV, aCol, aCell;
   GLint uM0, uM1, uM2, uC0, uC1, uC2, uEye, uR, uU, uF, uProj, uLit, uFog, uOpt, uOver, uFogCol, uTexS;
   GLint uTex, uTexSize, uTexOn;
 } Prog3D;
@@ -102,7 +102,7 @@ static Glr *R(Gpu *g) { return (Glr *)g->hwdata; }
 
 /* ================= shaders ================= */
 static const char *VS_3D =
-  "attribute vec3 aPos; attribute vec3 aNrm; attribute vec3 aCen; attribute vec2 aUV; attribute vec4 aCol; attribute vec4 aCell;\n"
+  "attribute vec3 aPos; attribute vec3 aNrm; attribute vec3 aSN; attribute vec3 aCen; attribute vec2 aUV; attribute vec4 aCol; attribute vec4 aCell;\n"
   "uniform vec4 uM0, uM1, uM2; uniform vec3 uC0, uC1, uC2;\n"
   "uniform vec3 uEye, uR, uU, uF; uniform vec4 uProj;\n"
   "uniform vec4 uLit; uniform vec4 uFog; uniform vec4 uOpt; uniform vec4 uOver; uniform vec3 uFogCol; uniform vec2 uTexS; uniform float uTexOn;\n"
@@ -111,10 +111,13 @@ static const char *VS_3D =
   "void main() {\n"
   "  vec3 w = world(aPos), c = world(aCen);\n"
   "  vec3 n = vec3(dot(uC0, aNrm), dot(uC1, aNrm), dot(uC2, aNrm));\n"
+  "  float side = 1.0;\n"
   "  if (dot(n, uEye - c) <= 0.0) {\n"                           /* face turned away from the camera */
   "    if (uOpt.x > 0.5) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }\n"
-  "    n = -n;\n"
+  "    n = -n; side = -1.0;\n"
   "  }\n"
+  /* glSmooth (uOpt.z): the light of this vertex with its smooth normal, turned around with the face */
+  "  if (uOpt.z > 0.5) n = side * vec3(dot(uC0, aSN), dot(uC1, aSN), dot(uC2, aSN));\n"
   "  float k = 1.0;\n"
   "  if (uFog.w > 0.5) { float l = length(n); float d = l > 0.0 ? dot(n, uLit.xyz) / l : 0.0; k = uLit.w + (1.0 - uLit.w) * max(d, 0.0); }\n"
   "  float ft = 0.0;\n"
@@ -261,17 +264,17 @@ enum { M_NONE, M_MESH, M_BATCH, M_QUAD, M_BILL, M_LINE };
 
 static void attribs(Glr *r, int m, int on) {
   Prog3D *P = &r->p3;
-  GLint list[6] = {-1, -1, -1, -1, -1, -1};
+  GLint list[7] = {-1, -1, -1, -1, -1, -1, -1};
   switch (m) {
     case M_MESH: case M_BATCH:
-      list[0] = P->aPos; list[1] = P->aNrm; list[2] = P->aCen; list[3] = P->aUV; list[4] = P->aCol;
+      list[0] = P->aPos; list[1] = P->aNrm; list[2] = P->aCen; list[3] = P->aUV; list[4] = P->aCol; list[6] = P->aSN;
       if (m == M_BATCH) list[5] = P->aCell;
       break;
     case M_QUAD: list[0] = r->pq_aP; list[1] = r->pq_aT; break;
     case M_BILL: list[0] = r->pb_aP; list[1] = r->pb_aT; break;
     case M_LINE: list[0] = r->pl_aPos; break;
   }
-  for (int i = 0; i < 6; i++) if (list[i] >= 0) { if (on) glEnableVertexAttribArray(list[i]); else glDisableVertexAttribArray(list[i]); }
+  for (int i = 0; i < 7; i++) if (list[i] >= 0) { if (on) glEnableVertexAttribArray(list[i]); else glDisableVertexAttribArray(list[i]); }
 }
 static void set_mode(Glr *r, int m) {
   if (r->mode == m) return;
@@ -421,7 +424,7 @@ static void face_normal(const float *a, const float *b, const float *c, float *n
   float l = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]); if (l > 0) { n[0] /= l; n[1] /= l; n[2] /= l; }
 }
 static inline void set_col(uint8_t *o, uint32_t c) { o[0] = (uint8_t)c; o[1] = (uint8_t)(c >> 8); o[2] = (uint8_t)(c >> 16); o[3] = (uint8_t)(c >> 24); }
-static void fill_verts(Glr *r, Vtx *out, const float *t, const float *uv, int n, const uint32_t *colors) {
+static void fill_verts(Glr *r, Vtx *out, const float *t, const float *uv, int n, const uint32_t *colors, const float *sn) {
   for (int i = 0; i < n; i++) {
     const float *a = t + i * 9, *b = a + 3, *c = a + 6;
     float nn[3]; face_normal(a, b, c, nn);
@@ -431,6 +434,8 @@ static void fill_verts(Glr *r, Vtx *out, const float *t, const float *uv, int n,
       Vtx *v = &out[i * 3 + k];
       memcpy(v->p, a + k * 3, sizeof v->p);
       v->n[0] = (int8_t)lroundf(nn[0] * 127); v->n[1] = (int8_t)lroundf(nn[1] * 127); v->n[2] = (int8_t)lroundf(nn[2] * 127); v->n[3] = 0;
+      const float *q = sn && !isnan(sn[i * 9]) ? sn + i * 9 + k * 3 : nn;   /* NaN: a flat triangle */
+      v->sn[0] = (int8_t)lroundf(q[0] * 127); v->sn[1] = (int8_t)lroundf(q[1] * 127); v->sn[2] = (int8_t)lroundf(q[2] * 127); v->sn[3] = 0;
       memcpy(v->cen, cen, sizeof cen);
       v->uv[0] = uv ? uv[i * 6 + k * 2] : 0; v->uv[1] = uv ? uv[i * 6 + k * 2 + 1] : 0;
       set_col(v->col, pc);
@@ -438,18 +443,27 @@ static void fill_verts(Glr *r, Vtx *out, const float *t, const float *uv, int n,
   }
 }
 /* VBO of a fixed mesh (primitives and glMkMesh do not change after creation); NULL if it must be streamed */
-static MeshEnt *mesh_vbo(Glr *r, const float *t, const float *uv, int n, const uint32_t *colors) {
+static MeshEnt *mesh_vbo(Glr *r, const float *t, const float *uv, int n, const uint32_t *colors, const float *sn) {
   size_t i = hash_ptr(t, MESH_SLOTS);
   for (size_t k = 0; k < MESH_SLOTS; k++, i = (i + 1) % MESH_SLOTS) {
     MeshEnt *e = &r->meshes[i];
-    if (e->key == t && e->n == n && e->cols == (colors != NULL)) return e;
+    if (e->key == t && e->n == n && e->cols == (colors != NULL)) {
+      if (sn && !e->sm) {   /* first time drawn with glSmooth: the buffer gets the smooth normals */
+        Vtx *v = tmp_verts(r, (size_t)n * 3);
+        fill_verts(r, v, t, uv, n, colors, sn);
+        glBindBuffer(GL_ARRAY_BUFFER, e->vbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(sizeof(Vtx) * n * 3), v, GL_STATIC_DRAW);
+        e->sm = 1;
+      }
+      return e;
+    }
     if (!e->key) {
       Vtx *v = tmp_verts(r, (size_t)n * 3);
-      fill_verts(r, v, t, uv, n, colors);
+      fill_verts(r, v, t, uv, n, colors, sn);
       glGenBuffers(1, &e->vbo);
       glBindBuffer(GL_ARRAY_BUFFER, e->vbo);
       glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(sizeof(Vtx) * n * 3), v, GL_STATIC_DRAW);
-      e->key = t; e->n = n; e->cols = colors != NULL;
+      e->key = t; e->n = n; e->cols = colors != NULL; e->sm = sn != NULL;
       return e;
     }
   }
@@ -463,7 +477,7 @@ static void make_key(Gpu *g, int tex, BatchKey *k) {
   float p[4]; proj(R(g), p);
   float v[] = {g->ex, g->ey, g->ez, g->rx, g->ry, g->rz, g->ux, g->uy, g->uz, g->fx, g->fy, g->fz, p[0], p[1], p[2], p[3],
                g->lx, g->ly, g->lz, g->ambient, g->fog_near, g->fog_far, g->fog_on ? 1.0f : 0.0f, g->lighting ? 1.0f : 0.0f,
-               g->fog_r / 255.0f, g->fog_g / 255.0f, g->fog_b / 255.0f, g->culling ? 1.0f : 0.0f};
+               g->fog_r / 255.0f, g->fog_g / 255.0f, g->fog_b / 255.0f, g->culling ? 1.0f : 0.0f, g->smooth && g->lighting ? 1.0f : 0.0f};
   memcpy(k->f, v, sizeof v);
   if (tex) { k->im = g->tex; k->tw = g->tex->w; k->th = g->tex->h; }
 }
@@ -491,13 +505,14 @@ static void batch_flush(Glr *r) {
   key_uniforms(r, &r->bkey);
   U4(r, uM0, 1, 0, 0, 0); U4(r, uM1, 0, 1, 0, 0); U4(r, uM2, 0, 0, 1, 0);
   U3(r, uC0, 1, 0, 0); U3(r, uC1, 0, 1, 0); U3(r, uC2, 0, 0, 1);
-  U4(r, uOpt, r->bkey.f[27], 0, 0, 0);
+  U4(r, uOpt, r->bkey.f[27], 0, r->bkey.f[28], 0);
   U2(r, uTexS, 1, 1);
   glBindBuffer(GL_ARRAY_BUFFER, r->vbo_batch);
   glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(sizeof(BVtx) * r->bn), r->bv, GL_STREAM_DRAW);
   Prog3D *P = &r->p3;
   glVertexAttribPointer(P->aPos, 3, GL_FLOAT, GL_FALSE, sizeof(BVtx), (void *)offsetof(BVtx, p));
   glVertexAttribPointer(P->aNrm, 3, GL_BYTE, GL_TRUE, sizeof(BVtx), (void *)offsetof(BVtx, n));
+  glVertexAttribPointer(P->aSN, 3, GL_BYTE, GL_TRUE, sizeof(BVtx), (void *)offsetof(BVtx, sn));
   glVertexAttribPointer(P->aCen, 3, GL_FLOAT, GL_FALSE, sizeof(BVtx), (void *)offsetof(BVtx, cen));
   glVertexAttribPointer(P->aUV, 2, GL_FLOAT, GL_FALSE, sizeof(BVtx), (void *)offsetof(BVtx, uv));
   glVertexAttribPointer(P->aCol, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(BVtx), (void *)offsetof(BVtx, col));
@@ -509,7 +524,7 @@ static void batch_flush(Glr *r) {
 }
 
 /* adds a small mesh to the batch, already transformed to the world (as the shader does with big meshes) */
-static void batch_add(Glr *r, const BatchKey *k, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors) {
+static void batch_add(Glr *r, const BatchKey *k, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors, const float *sn) {
   Gpu *g = r->g;
   if (r->bn && (memcmp(k, &r->bkey, sizeof *k) || r->bn + (size_t)n * 3 > BATCH_VERTS)) batch_flush(r);
   if (!r->bn) r->bkey = *k;
@@ -539,6 +554,13 @@ static void batch_add(Glr *r, const BatchKey *k, const float *t, const float *uv
     for (int q = 0; q < 3; q++, out++) {
       memcpy(out->p, w + q * 3, sizeof out->p);
       out->n[0] = (int8_t)lroundf(nw[0] * 127); out->n[1] = (int8_t)lroundf(nw[1] * 127); out->n[2] = (int8_t)lroundf(nw[2] * 127); out->n[3] = 0;
+      float sw[3] = {nw[0], nw[1], nw[2]};   /* smooth normal to the world (without them: the face normal) */
+      if (sn && !isnan(sn[i * 9])) {         /* NaN: a flat triangle */
+        const float *s0 = sn + i * 9 + q * 3;
+        sw[0] = C[0] * s0[0] + C[1] * s0[1] + C[2] * s0[2]; sw[1] = C[3] * s0[0] + C[4] * s0[1] + C[5] * s0[2]; sw[2] = C[6] * s0[0] + C[7] * s0[1] + C[8] * s0[2];
+        float sl = sqrtf(sw[0] * sw[0] + sw[1] * sw[1] + sw[2] * sw[2]); if (sl > 0) { sw[0] /= sl; sw[1] /= sl; sw[2] /= sl; }
+      }
+      out->sn[0] = (int8_t)lroundf(sw[0] * 127); out->sn[1] = (int8_t)lroundf(sw[1] * 127); out->sn[2] = (int8_t)lroundf(sw[2] * 127); out->sn[3] = 0;
       memcpy(out->cen, cen, sizeof cen);
       out->uv[0] = uv ? uv[i * 6 + q * 2] * su : 0; out->uv[1] = uv ? uv[i * 6 + q * 2 + 1] * sv : 0;
       set_col(out->col, pc);
@@ -548,19 +570,19 @@ static void batch_add(Glr *r, const BatchKey *k, const float *t, const float *uv
   r->bn += (size_t)n * 3;
 }
 
-static void hw_tris(Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors) {
+static void hw_tris(Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors, const float *sn) {
   if (n <= 0) return;
   Glr *r = R(g);
   int tex = uv && g->tex_on && g->tex;
   BatchKey k; make_key(g, tex, &k);
   /* small meshes (floors, walls, cubes) are batched and drawn at once */
-  if (n <= BATCH_MAX_TRIS) { batch_add(r, &k, t, uv, n, c, colors); return; }
+  if (n <= BATCH_MAX_TRIS) { batch_add(r, &k, t, uv, n, c, colors, sn); return; }
   batch_flush(r);
-  MeshEnt *e = mesh_vbo(r, t, uv, n, colors);
+  MeshEnt *e = mesh_vbo(r, t, uv, n, colors, sn);
   if (!e) {   /* table full: should not happen; drawn in pieces in batches */
     for (int i = 0; i < n; i += BATCH_MAX_TRIS) {
       int q = n - i < BATCH_MAX_TRIS ? n - i : BATCH_MAX_TRIS;
-      batch_add(r, &k, t + i * 9, uv ? uv + i * 6 : NULL, q, c, colors ? colors + i : NULL);
+      batch_add(r, &k, t + i * 9, uv ? uv + i * 6 : NULL, q, c, colors ? colors + i : NULL, sn ? sn + i * 9 : NULL);
     }
     return;
   }
@@ -575,7 +597,7 @@ static void hw_tris(Gpu *g, const float *t, const float *uv, int n, uint32_t c, 
   U3(r, uC0, b1 * c2 - b2 * c1, b2 * c0 - b0 * c2, b0 * c1 - b1 * c0);
   U3(r, uC1, c1 * a2 - c2 * a1, c2 * a0 - c0 * a2, c0 * a1 - c1 * a0);
   U3(r, uC2, a1 * b2 - a2 * b1, a2 * b0 - a0 * b2, a0 * b1 - a1 * b0);
-  U4(r, uOpt, k.f[27], colors ? 0.0f : 1.0f, 0, 0);
+  U4(r, uOpt, k.f[27], colors ? 0.0f : 1.0f, k.f[28], 0);
   U4(r, uOver, (c & 255) / 255.0f, ((c >> 8) & 255) / 255.0f, ((c >> 16) & 255) / 255.0f, (c >> 24) / 255.0f);
   if (tex) {
     U2(r, uTexS, g->trw * g->tru, g->trh * g->trv);
@@ -584,6 +606,7 @@ static void hw_tris(Gpu *g, const float *t, const float *uv, int n, uint32_t c, 
   glBindBuffer(GL_ARRAY_BUFFER, e->vbo);
   glVertexAttribPointer(P->aPos, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void *)offsetof(Vtx, p));
   glVertexAttribPointer(P->aNrm, 3, GL_BYTE, GL_TRUE, sizeof(Vtx), (void *)offsetof(Vtx, n));
+  glVertexAttribPointer(P->aSN, 3, GL_BYTE, GL_TRUE, sizeof(Vtx), (void *)offsetof(Vtx, sn));
   glVertexAttribPointer(P->aCen, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void *)offsetof(Vtx, cen));
   glVertexAttribPointer(P->aUV, 2, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void *)offsetof(Vtx, uv));
   glVertexAttribPointer(P->aCol, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vtx), (void *)offsetof(Vtx, col));
@@ -647,6 +670,8 @@ void glr_end_frame(Gpu *g) {
   glViewport(0, 0, r->w, r->h);
   r->bound = 0;
   quad(r, r->tex_draw, 0, -1, -1, 1, 1, 0, 0, 1, 1);
+  /* the drawing image cannot stay bound while the next frame draws into it (WebGL drops those draws) */
+  bind_tex(r, r->tex_blank);
 }
 
 void glr_present(Gpu *g, int win_w, int win_h) {
@@ -678,12 +703,12 @@ const char *glr_info(Gpu *g) { Glr *r = R(g); return r ? r->info : "software"; }
 void glr_finish(Gpu *g) { (void)g; glFinish(); }
 
 /* ================= attach and detach ================= */
-static int target(GLuint *fbo, GLuint *tex, int w, int h, GLuint depth) {
+static int target(GLuint *fbo, GLuint *tex, int w, int h, GLuint depth, GLenum attach) {
   *tex = new_tex(w, h, NULL);
   glGenFramebuffers(1, fbo);
   glBindFramebuffer(GL_FRAMEBUFFER, *fbo);
   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, *tex, 0);
-  if (depth) glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+  if (depth) glFramebufferRenderbuffer(GL_FRAMEBUFFER, attach, GL_RENDERBUFFER, depth);
   return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE ? 0 : -1;
 }
 
@@ -695,7 +720,7 @@ int glr_attach(Gpu *g, char *err, size_t errlen) {
       !(r->pb = program(VS_BILL, FS_BILL, err, errlen)) || !(r->pl = program(VS_LINE, FS_LINE, err, errlen))) { free(r); return -1; }
   #define A(n) P->n = glGetAttribLocation(P->prog, #n)
   #define U(n) P->n = glGetUniformLocation(P->prog, #n)
-  A(aPos); A(aNrm); A(aCen); A(aUV); A(aCol); A(aCell);
+  A(aPos); A(aNrm); A(aSN); A(aCen); A(aUV); A(aCol); A(aCell);
   U(uM0); U(uM1); U(uM2); U(uC0); U(uC1); U(uC2); U(uEye); U(uR); U(uU); U(uF); U(uProj); U(uLit); U(uFog); U(uOpt);
   U(uOver); U(uFogCol); U(uTexS); U(uTex); U(uTexSize); U(uTexOn);
   #undef A
@@ -711,11 +736,20 @@ int glr_attach(Gpu *g, char *err, size_t errlen) {
 
   /* 24-bit depth if possible: with 16 distant surfaces flicker */
   const char *ext = (const char *)glGetString(GL_EXTENSIONS);
-  int d24 = DESKTOP_GL || (ext && strstr(ext, "GL_OES_depth24"));
   glGenRenderbuffers(1, &r->rb_depth);
   glBindRenderbuffer(GL_RENDERBUFFER, r->rb_depth);
+#ifdef __EMSCRIPTEN__
+  /* WebGL 1 has no 24-bit depth renderbuffer, but DEPTH_STENCIL is always there and has 24 bits almost everywhere */
+  int d24 = 1;
+  GLenum depth_attach = 0x821A;   /* GL_DEPTH_STENCIL_ATTACHMENT */
+  glRenderbufferStorage(GL_RENDERBUFFER, 0x84F9 /* GL_DEPTH_STENCIL */, r->w, r->h);
+#else
+  int d24 = DESKTOP_GL || (ext && strstr(ext, "GL_OES_depth24"));
+  GLenum depth_attach = GL_DEPTH_ATTACHMENT;
   glRenderbufferStorage(GL_RENDERBUFFER, d24 ? GL_DEPTH_COMPONENT24 : GL_DEPTH_COMPONENT16, r->w, r->h);
-  if (target(&r->fbo_draw, &r->tex_draw, r->w, r->h, r->rb_depth) || target(&r->fbo_done, &r->tex_done, r->w, r->h, 0)) {
+#endif
+  (void)ext;
+  if (target(&r->fbo_draw, &r->tex_draw, r->w, r->h, r->rb_depth, depth_attach) || target(&r->fbo_done, &r->tex_done, r->w, r->h, 0, 0)) {
     snprintf(err, errlen, "could not create the offscreen image (framebuffer)");
     free(r); return -1;
   }

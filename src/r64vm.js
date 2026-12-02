@@ -20,7 +20,7 @@
     0x15: ['rectf', 10], 0x16: ['circ', 10], 0x17: ['circf', 10], 0x18: ['tri', 10], 0x19: ['text', 10], 0x1A: ['rgb', 2], 0x1B: ['font', 10],
     0x20: ['sprdef', 20], 0x21: ['spr', 10], 0x22: ['image', 10], 0x23: ['imgsize', 2], 0x24: ['grid', 10], 0x25: ['blit', 10],
     0x26: ['tile', 10], 0x27: ['sspr', 10], 0x40: ['glCam', 10], 0x41: ['glFov', 5], 0x42: ['glLight', 5], 0x43: ['glAmbient', 5],
-    0x44: ['glLit', 5], 0x45: ['glCull', 5], 0x46: ['glFog', 5], 0x47: ['glTexture', 5], 0x48: ['glTexRepeat', 5],
+    0x44: ['glLit', 5], 0x45: ['glCull', 5], 0x46: ['glFog', 5], 0x47: ['glTexture', 5], 0x48: ['glTexRepeat', 5], 0x49: ['glSmooth', 5],
     0x50: ['glIdent', 5], 0x51: ['glPush', 5], 0x52: ['glPop', 5], 0x53: ['glMove', 5], 0x54: ['glTurn', 8], 0x55: ['glSize', 5],
     0x60: ['glCube', 20], 0x61: ['glPlane', 20], 0x62: ['glPyramid', 20], 0x63: ['glSphere', 20], 0x64: ['glCyl', 20],
     0x65: ['glTri', 15], 0x66: ['glTriT', 15], 0x67: ['glLine', 15], 0x68: ['glSpr', 15], 0x69: ['glTile', 15],

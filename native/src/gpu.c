@@ -99,7 +99,7 @@ static void box_uv(TriList *l) {
   }
 }
 static Mesh to_mesh(TriList *l) {
-  Mesh m; m.n = l->n;
+  Mesh m; m.n = l->n; m.sn = NULL;
   m.t = malloc(sizeof(float) * 9 * l->n); m.uv = malloc(sizeof(float) * 6 * l->n);
   for (int i = 0; i < l->n; i++) for (int k = 0; k < 3; k++) {
     for (int j = 0; j < 3; j++) m.t[i * 9 + k * 3 + j] = l->t[i].v[k].p[j];
@@ -187,12 +187,12 @@ void gpu_init(Gpu *g, int w, int h) {
 }
 void gpu_free(Gpu *g) {
   free(g->fb); free(g->zb);
-  for (int i = 0; i < PRIM_COUNT; i++) { free(g->prims[i].t); free(g->prims[i].uv); }
+  for (int i = 0; i < PRIM_COUNT; i++) { free(g->prims[i].t); free(g->prims[i].uv); free(g->prims[i].sn); }
   for (int i = 0; i < MAX_IMAGES; i++) free(g->img_idx[i]);
 }
 void gpu_reset(Gpu *g) {
   gpu_ident(g);
-  g->msp = 0; g->ambient = 0.35f; g->lighting = 1; g->culling = 1;
+  g->msp = 0; g->ambient = 0.35f; g->lighting = 1; g->culling = 1; g->smooth = 0;
   gpu_light(g, -0.5f, 1, -0.6f);
   g->fog_on = 0;
   gpu_fov(g, 60);
@@ -496,7 +496,163 @@ NOINLINE static void raster_tex(Gpu *g, float x0, float y0, float w0, float s0, 
     }
   }
 }
+/* ================= Gouraud (glSmooth) =================
+ * The light k of each vertex is interpolated across the triangle and each pixel gets the same formula as the
+ * flat triangles with its own k: (int)(r*k + (fog - r*k)*ft). Untextured: k linear on the screen. */
+NOINLINE static void raster_smooth(Gpu *g, float x0, float y0, float w0, float k0, float x1, float y1, float w1, float k1,
+                                   float x2, float y2, float w2, float k2, uint32_t c, float ft) {
+  float t;
+  if (!(c >> 24)) return;
+  const int opaque = (c >> 24) == 255;
+  if (y1 < y0) { SW3(x0, x1); SW3(y0, y1); SW3(w0, w1); SW3(k0, k1); }
+  if (y2 < y0) { SW3(x0, x2); SW3(y0, y2); SW3(w0, w2); SW3(k0, k2); }
+  if (y2 < y1) { SW3(x1, x2); SW3(y1, y2); SW3(w1, w2); SW3(k1, k2); }
+  const int W = g->w, H = g->h;
+  if (y2 < 0 || y0 >= H) return;
+  float dy02 = y2 - y0;
+  if (!(dy02 > 0)) return;
+  const float cr = (float)(c & 255), cg = (float)((c >> 8) & 255), cb = (float)((c >> 16) & 255);
+  const float fr = (float)g->fog_r, fg = (float)g->fog_g, fb_ = (float)g->fog_b;
+  const uint32_t ca = c & 0xff000000u;
+  int ys = (int)ceilf(y0 - 0.5f), ye = (int)ceilf(y2 - 0.5f);
+  if (ys < 0) ys = 0;
+  if (ye > H) ye = H;
+  float dy01 = y1 - y0, dy12 = y2 - y1;
+  for (int y = ys; y < ye; y++) {
+    float yc = y + 0.5f, ta = (yc - y0) / dy02;
+    float xa = x0 + (x2 - x0) * ta, wa = w0 + (w2 - w0) * ta, ka = k0 + (k2 - k0) * ta, xb, wb, kb;
+    if (yc < y1) { float q = dy01 > 0 ? (yc - y0) / dy01 : 0; xb = x0 + (x1 - x0) * q; wb = w0 + (w1 - w0) * q; kb = k0 + (k1 - k0) * q; }
+    else { float q = dy12 > 0 ? (yc - y1) / dy12 : 1; xb = x1 + (x2 - x1) * q; wb = w1 + (w2 - w1) * q; kb = k1 + (k2 - k1) * q; }
+    if (xa > xb) { SW3(xa, xb); SW3(wa, wb); SW3(ka, kb); }
+    int xs = (int)ceilf(xa - 0.5f), xe = (int)ceilf(xb - 0.5f);
+    if (xs < 0) xs = 0;
+    if (xe > W) xe = W;
+    if (xs >= xe) continue;
+    uint32_t *fb = g->fb + y * W; float *zb = g->zb + y * W;
+    float span = xb - xa, dw = span > 0 ? (wb - wa) / span : 0, dk = span > 0 ? (kb - ka) / span : 0;
+    float off = xs + 0.5f - xa, w = wa + off * dw, k = ka + off * dk;
+    for (int x = xs; x < xe; x++, w += dw, k += dk) {
+      if (!(w > zb[x])) continue;
+      float r = cr * k, gg = cg * k, b = cb * k;
+      uint32_t p = (pack((int)(r + (fr - r) * ft), (int)(gg + (fg - gg) * ft), (int)(b + (fb_ - b) * ft)) & 0xffffffu) | ca;
+      zb[x] = w;
+      fb[x] = opaque ? p : blend(p, fb[x]);
+    }
+  }
+}
+
+/* Textured Gouraud: each vertex x, y, w, u*w, v*w, k*w; k is perspective-correct like u and v (every 16 pixels) */
+NOINLINE static void raster_tex_smooth(Gpu *g, const float *A, const float *B, const float *C, float ft) {
+  float t;
+  float x0 = A[0], y0 = A[1], w0 = A[2], s0 = A[3], t0 = A[4], k0 = A[5];
+  float x1 = B[0], y1 = B[1], w1 = B[2], s1 = B[3], t1 = B[4], k1 = B[5];
+  float x2 = C[0], y2 = C[1], w2 = C[2], s2 = C[3], t2 = C[4], k2 = C[5];
+  if (y1 < y0) { SW3(x0, x1); SW3(y0, y1); SW3(w0, w1); SW3(s0, s1); SW3(t0, t1); SW3(k0, k1); }
+  if (y2 < y0) { SW3(x0, x2); SW3(y0, y2); SW3(w0, w2); SW3(s0, s2); SW3(t0, t2); SW3(k0, k2); }
+  if (y2 < y1) { SW3(x1, x2); SW3(y1, y2); SW3(w1, w2); SW3(s1, s2); SW3(t1, t2); SW3(k1, k2); }
+  const int W = g->w, H = g->h;
+  if (y2 < 0 || y0 >= H) return;
+  float dy02 = y2 - y0;
+  if (!(dy02 > 0)) return;
+  const GpuImage *im = g->tex;
+  const uint32_t *px = im->px;
+  const int iw = im->w, rx = g->trx, ry = g->try_, rw = g->trw, rh = g->trh, pow2 = g->tpow2, mw = rw - 1, mh = rh - 1;
+  const float fr = (float)g->fog_r, fg = (float)g->fog_g, fb_ = (float)g->fog_b;
+  int ys = (int)ceilf(y0 - 0.5f), ye = (int)ceilf(y2 - 0.5f);
+  if (ys < 0) ys = 0;
+  if (ye > H) ye = H;
+  float dy01 = y1 - y0, dy12 = y2 - y1;
+  for (int y = ys; y < ye; y++) {
+    float yc = y + 0.5f, ta = (yc - y0) / dy02;
+    float xa = x0 + (x2 - x0) * ta, wa = w0 + (w2 - w0) * ta, sa = s0 + (s2 - s0) * ta, qa = t0 + (t2 - t0) * ta, ka = k0 + (k2 - k0) * ta;
+    float xb, wb, sb, qb, kb;
+    if (yc < y1) { float q = dy01 > 0 ? (yc - y0) / dy01 : 0; xb = x0 + (x1 - x0) * q; wb = w0 + (w1 - w0) * q; sb = s0 + (s1 - s0) * q; qb = t0 + (t1 - t0) * q; kb = k0 + (k1 - k0) * q; }
+    else { float q = dy12 > 0 ? (yc - y1) / dy12 : 1; xb = x1 + (x2 - x1) * q; wb = w1 + (w2 - w1) * q; sb = s1 + (s2 - s1) * q; qb = t1 + (t2 - t1) * q; kb = k1 + (k2 - k1) * q; }
+    if (xa > xb) { SW3(xa, xb); SW3(wa, wb); SW3(sa, sb); SW3(qa, qb); SW3(ka, kb); }
+    int xs = (int)ceilf(xa - 0.5f), xe = (int)ceilf(xb - 0.5f);
+    if (xs < 0) xs = 0;
+    if (xe > W) xe = W;
+    if (xs >= xe) continue;
+    float span = xb - xa, inv = span > 0 ? 1 / span : 0;
+    float dw = (wb - wa) * inv, ds = (sb - sa) * inv, dq = (qb - qa) * inv, dkq = (kb - ka) * inv, off = xs + 0.5f - xa;
+    float w = wa + off * dw, ss = sa + off * ds, tt = qa + off * dq, kk = ka + off * dkq;
+    uint32_t *fb = g->fb + y * W; float *zb = g->zb + y * W;
+    float u0 = ss / w, v0 = tt / w, l0 = kk / w;
+    for (int x = xs; x < xe;) {
+      int n = xe - x < 16 ? xe - x : 16;
+      float w1n = w + dw * n, s1n = ss + ds * n, t1n = tt + dq * n, k1n = kk + dkq * n;
+      float u1 = s1n / w1n, v1 = t1n / w1n, l1 = k1n / w1n;
+      float du = (u1 - u0) / n, dv = (v1 - v0) / n, dl = (l1 - l0) / n, u = u0, v = v0, l = l0, ww = w;
+      for (int e = x + n; x < e; x++, u += du, v += dv, l += dl, ww += dw) {
+        if (!(ww > zb[x])) continue;
+        int tu = (int)floorf(u), tv = (int)floorf(v);
+        if (pow2) { tu &= mw; tv &= mh; } else { tu %= rw; if (tu < 0) tu += rw; tv %= rh; if (tv < 0) tv += rh; }
+        uint32_t c = px[(ry + tv) * iw + rx + tu];
+        if (!(c >> 24)) continue;        /* alpha 0: neither color nor depth */
+        float r = (float)(c & 255) * l, gg = (float)((c >> 8) & 255) * l, b = (float)((c >> 16) & 255) * l;
+        c = (pack((int)(r + (fr - r) * ft), (int)(gg + (fg - gg) * ft), (int)(b + (fb_ - b) * ft)) & 0xffffffu) | (c & 0xff000000u);
+        zb[x] = ww;
+        fb[x] = (c >> 24) == 255 ? c : blend(c, fb[x]);
+      }
+      w = w1n; ss = s1n; tt = t1n; kk = k1n; u0 = u1; v0 = v1; l0 = l1;
+    }
+  }
+}
 #undef SW3
+
+/* ================= smooth normals (glSmooth) ================= */
+static inline uint32_t fbits(float x) { x += 0.0f; uint32_t u; memcpy(&u, &x, 4); return u; }   /* -0 counts as 0 */
+float *gpu_smooth_normals(const float *t, int n) {
+  int nc = n * 3;
+  double *fn = malloc(sizeof(double) * 3 * (size_t)(n ? n : 1));
+  float *out = malloc(sizeof(float) * 9 * (size_t)(n ? n : 1));
+  int *grp = malloc(sizeof(int) * (size_t)(nc ? nc : 1)), *rep = malloc(sizeof(int) * (size_t)(nc ? nc : 1));
+  size_t cap = 16; while (cap < (size_t)nc * 2) cap <<= 1;
+  int *slot = malloc(sizeof(int) * cap);
+  if (!fn || !out || !grp || !rep || !slot) { free(fn); free(out); free(grp); free(rep); free(slot); return NULL; }
+  for (int i = 0; i < n; i++) {             /* face normals */
+    const float *a = t + i * 9, *b = a + 3, *c = a + 6;
+    double ux = (double)b[0] - a[0], uy = (double)b[1] - a[1], uz = (double)b[2] - a[2], vx = (double)c[0] - a[0], vy = (double)c[1] - a[1], vz = (double)c[2] - a[2];
+    double x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx, l = sqrt(x * x + y * y + z * z);
+    if (l > 0) { x /= l; y /= l; z /= l; } else x = y = z = 0;
+    fn[i * 3] = x; fn[i * 3 + 1] = y; fn[i * 3 + 2] = z;
+  }
+  for (size_t i = 0; i < cap; i++) slot[i] = -1;
+  int ng = 0;
+  for (int c = 0; c < nc; c++) {            /* corners with the same position: one group */
+    const float *p = t + c * 3;
+    uint32_t h = fbits(p[0]) * 0x9E3779B1u ^ fbits(p[1]) * 0x85EBCA77u ^ fbits(p[2]) * 0xC2B2AE3Du;
+    size_t k = (h ^ (h >> 15)) & (cap - 1);
+    for (;; k = (k + 1) & (cap - 1)) {
+      if (slot[k] < 0) { slot[k] = ng; rep[ng++] = c; grp[c] = slot[k]; break; }
+      const float *q = t + rep[slot[k]] * 3;
+      if (q[0] == p[0] && q[1] == p[1] && q[2] == p[2]) { grp[c] = slot[k]; break; }
+    }
+  }
+  /* the corners of each group, in a single list */
+  int *start = calloc((size_t)ng + 1, sizeof(int)), *list = malloc(sizeof(int) * (size_t)(nc ? nc : 1)), *fill = malloc(sizeof(int) * (size_t)(ng ? ng : 1));
+  for (int c = 0; c < nc; c++) start[grp[c] + 1]++;
+  for (int g2 = 0; g2 < ng; g2++) { start[g2 + 1] += start[g2]; fill[g2] = start[g2]; }
+  for (int c = 0; c < nc; c++) list[fill[grp[c]]++] = c;
+  int snapped = 0;
+  for (int c = 0; c < nc; c++) {
+    const double *fi = fn + (c / 3) * 3;
+    double sx = 0, sy = 0, sz = 0;
+    for (int e = start[grp[c]]; e < start[grp[c] + 1]; e++) {   /* every corner at that position */
+      const double *fj = fn + (list[e] / 3) * 3;
+      if (fi[0] * fj[0] + fi[1] * fj[1] + fi[2] * fj[2] >= 0.5) { sx += fj[0]; sy += fj[1]; sz += fj[2]; }
+    }
+    double l = sqrt(sx * sx + sy * sy + sz * sz);
+    if (l > 0) { sx /= l; sy /= l; sz /= l; }
+    /* (almost) the face normal: exactly the face normal, so hard edges look the same as without glSmooth */
+    if (!(l > 0) || sx * fi[0] + sy * fi[1] + sz * fi[2] > 0.999999) { sx = fi[0]; sy = fi[1]; sz = fi[2]; snapped++; }
+    out[c * 3] = (float)sx; out[c * 3 + 1] = (float)sy; out[c * 3 + 2] = (float)sz;
+    /* the 3 corners took the face normal: the triangle is flat (NaN marks it; it is drawn by the flat path) */
+    if (c % 3 == 2) { if (snapped == 3) out[c * 3 - 6] = NAN; snapped = 0; }
+  }
+  free(fn); free(grp); free(rep); free(slot); free(start); free(list); free(fill);
+  return out;
+}
 
 void gpu_tri2d(Gpu *g, float x0, float y0, float x1, float y1, float x2, float y2, uint32_t c) {
   dirty(g, fminf(x0, fminf(x1, x2)), fminf(y0, fminf(y1, y2)), fmaxf(x0, fmaxf(x1, x2)), fmaxf(y0, fmaxf(y1, y2)));
@@ -719,12 +875,12 @@ int gpu_texture(Gpu *g, int id, int n, char *err) {
 void gpu_texrepeat(Gpu *g, float u, float v) { g->tru = u; g->trv = v; }
 
 /* triangle in world coordinates: light, camera, near clipping and raster */
-NOINLINE static void tri_world(Gpu *g, float ax, float ay, float az, float bx, float by, float bz, float cx, float cy, float cz, uint32_t c, const float *uv) {
+NOINLINE static void tri_world(Gpu *g, float ax, float ay, float az, float bx, float by, float bz, float cx, float cy, float cz, uint32_t c, const float *uv, const float *wn) {
   float ux = bx - ax, uy = by - ay, uz = bz - az, vx = cx - ax, vy = cy - ay, vz = cz - az;
   float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-  float facing = nx * (g->ex - ax) + ny * (g->ey - ay) + nz * (g->ez - az);
-  if (facing <= 0) { if (g->culling) return; nx = -nx; ny = -ny; nz = -nz; }
-  float V[3][5];
+  float facing = nx * (g->ex - ax) + ny * (g->ey - ay) + nz * (g->ez - az), side = 1;
+  if (facing <= 0) { if (g->culling) return; nx = -nx; ny = -ny; nz = -nz; side = -1; }
+  float V[3][6];
   float P[3][3] = {{ax, ay, az}, {bx, by, bz}, {cx, cy, cz}};
   int nin = 0;
   for (int i = 0; i < 3; i++) {
@@ -748,8 +904,21 @@ NOINLINE static void tri_world(Gpu *g, float ax, float ay, float az, float bx, f
     ft = ft < 0 ? 0 : ft > 1 ? 1 : ft;
   }
   int tex = uv && g->tex_on;
+  /* Gouraud: the light of each vertex with its smooth normal (turned around with the face if it is seen from behind) */
+  const int sm = wn && g->lighting;
+  if (sm) for (int i = 0; i < 3; i++) {
+    float d = side * (wn[i * 3] * g->lx + wn[i * 3 + 1] * g->ly + wn[i * 3 + 2] * g->lz);
+    if (d < 0) d = 0;
+    V[i][5] = g->ambient + (1 - g->ambient) * d;
+  } else for (int i = 0; i < 3; i++) V[i][5] = 1;
   uint32_t cc = 0;
-  if (tex) {
+  if (tex && sm) {
+    float su = g->trw * g->tru, sv = g->trh * g->trv;
+    for (int i = 0; i < 3; i++) { V[i][3] = uv[i * 2] * su; V[i][4] = uv[i * 2 + 1] * sv; }
+  } else if (sm) {
+    if (!(c >> 24)) { g->tris++; return; }
+    for (int i = 0; i < 3; i++) V[i][3] = V[i][4] = 0;
+  } else if (tex) {
     if (g->tex->idx)                      /* palette image: light and fog of the 64 colors */
       for (int i = 0; i < 64; i++) {
         uint32_t p = g->pal32[i];
@@ -768,36 +937,50 @@ NOINLINE static void tri_world(Gpu *g, float ax, float ay, float az, float bx, f
   }
   g->tris++;
   float f = g->focal, hw = g->w / 2.0f, hh = g->h / 2.0f;
-  float out[4][5]; int n = 0;
+  float out[4][6]; int n = 0;
   if (nin == 3) { memcpy(out, V, sizeof V); n = 3; }
   else {
     for (int i = 0; i < 3; i++) {
       float *A = V[i], *B = V[(i + 1) % 3];
       int ain = A[2] >= NEAR, bin = B[2] >= NEAR;
-      if (ain) memcpy(out[n++], A, sizeof(float) * 5);
+      if (ain) memcpy(out[n++], A, sizeof(float) * 6);
       if (ain != bin) {
         float t = (NEAR - A[2]) / (B[2] - A[2]);
-        for (int j = 0; j < 5; j++) out[n][j] = A[j] + (B[j] - A[j]) * t;
+        for (int j = 0; j < 6; j++) out[n][j] = A[j] + (B[j] - A[j]) * t;
         out[n][2] = NEAR; n++;
       }
     }
   }
-  float S[4][5];
+  float S[4][6];
   for (int i = 0; i < n; i++) {
     float w = 1 / out[i][2];
     S[i][0] = hw + out[i][0] * f * w; S[i][1] = hh - out[i][1] * f * w; S[i][2] = w; S[i][3] = out[i][3] * w; S[i][4] = out[i][4] * w;
+    S[i][5] = tex ? out[i][5] * w : out[i][5];   /* k: perspective-correct with a texture, linear on the screen without */
   }
   for (int i = 1; i + 1 < n; i++) {
     float *A = S[0], *B = S[i], *C = S[i + 1];
-    if (tex) raster_tex(g, A[0], A[1], A[2], A[3], A[4], B[0], B[1], B[2], B[3], B[4], C[0], C[1], C[2], C[3], C[4]);
+    if (sm && tex) raster_tex_smooth(g, A, B, C, ft);
+    else if (sm) raster_smooth(g, A[0], A[1], A[2], A[5], B[0], B[1], B[2], B[5], C[0], C[1], C[2], C[5], c, ft);
+    else if (tex) raster_tex(g, A[0], A[1], A[2], A[3], A[4], B[0], B[1], B[2], B[3], B[4], C[0], C[1], C[2], C[3], C[4]);
     else raster(g, A[0], A[1], A[2], B[0], B[1], B[2], C[0], C[1], C[2], cc, 0);
   }
 }
 
-void gpu_draw(Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors) {
+void gpu_draw(Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors, float **sn) {
   const float *m = g->m;
   g->sent += n;
-  if (g->hw) { if (g->dirty2d) g->hw->flush2d(g); g->hw->tris(g, t, uv, n, c, colors); return; }
+  /* glSmooth: the smooth normals of the mesh, computed once (a loose triangle has its face normal: nothing changes) */
+  const float *smn = NULL;
+  if (g->smooth && g->lighting && sn && n > 0) { if (!*sn) *sn = gpu_smooth_normals(t, n); smn = *sn; }
+  if (g->hw) { if (g->dirty2d) g->hw->flush2d(g); g->hw->tris(g, t, uv, n, c, colors, smn); return; }
+  /* normals to the world: the cofactor matrix of the model matrix (keeps them perpendicular when scaled) */
+  float C[9] = {0};
+  if (smn) {
+    float a0 = m[0], a1 = m[1], a2 = m[2], b0 = m[4], b1 = m[5], b2 = m[6], c0 = m[8], c1 = m[9], c2 = m[10];
+    C[0] = b1 * c2 - b2 * c1; C[1] = b2 * c0 - b0 * c2; C[2] = b0 * c1 - b1 * c0;
+    C[3] = c1 * a2 - c2 * a1; C[4] = c2 * a0 - c0 * a2; C[5] = c0 * a1 - c1 * a0;
+    C[6] = a1 * b2 - a2 * b1; C[7] = a2 * b0 - a0 * b2; C[8] = a0 * b1 - a1 * b0;
+  }
   for (int i = 0; i < n; i++) {
     const float *p = t + i * 9;
     float w[9];
@@ -807,11 +990,19 @@ void gpu_draw(Gpu *g, const float *t, const float *uv, int n, uint32_t c, const 
       w[k * 3 + 1] = m[4] * x + m[5] * y + m[6] * z + m[7];
       w[k * 3 + 2] = m[8] * x + m[9] * y + m[10] * z + m[11];
     }
-    tri_world(g, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], colors ? colors[i] : c, uv ? uv + i * 6 : NULL);
+    float wn[9];
+    const int flat = !smn || isnan(smn[i * 9]);   /* a triangle whose corners all have its face normal */
+    if (!flat) for (int k = 0; k < 3; k++) {
+      const float *q = smn + i * 9 + k * 3;
+      float x = C[0] * q[0] + C[1] * q[1] + C[2] * q[2], y = C[3] * q[0] + C[4] * q[1] + C[5] * q[2], z = C[6] * q[0] + C[7] * q[1] + C[8] * q[2];
+      float l = sqrtf(x * x + y * y + z * z); if (l > 0) { x /= l; y /= l; z /= l; }
+      wn[k * 3] = x; wn[k * 3 + 1] = y; wn[k * 3 + 2] = z;
+    }
+    tri_world(g, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], colors ? colors[i] : c, uv ? uv + i * 6 : NULL, flat ? NULL : wn);
   }
 }
-void gpu_prim(Gpu *g, int kind, uint32_t c) { if (kind >= 0 && kind < PRIM_COUNT) gpu_draw(g, g->prims[kind].t, g->prims[kind].uv, g->prims[kind].n, c, NULL); }
-void gpu_tri3(Gpu *g, const float *v, uint32_t c, const float *uv) { gpu_draw(g, v, uv, 1, c, NULL); }
+void gpu_prim(Gpu *g, int kind, uint32_t c) { if (kind >= 0 && kind < PRIM_COUNT) gpu_draw(g, g->prims[kind].t, g->prims[kind].uv, g->prims[kind].n, c, NULL, &g->prims[kind].sn); }
+void gpu_tri3(Gpu *g, const float *v, uint32_t c, const float *uv) { gpu_draw(g, v, uv, 1, c, NULL, NULL); }
 
 static void to_view(Gpu *g, float x, float y, float z, float *v) {
   const float *m = g->m;

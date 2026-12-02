@@ -54,7 +54,7 @@
 </div>
 <canvas id="screen" width="640" height="480" tabindex="0"></canvas>
 <div class="help">
-  The native console compiled to WebAssembly: official Lua 5.3, R64 CPU at 12 MHz, 16 MB of RAM and 64 MB of VRAM. Runs v6 (R64 ASM) and v5 cartridges.
+  The native console compiled to WebAssembly: official Lua 5.3, R64 CPU at 12 MHz, 16 MB of RAM and 64 MB of VRAM. Runs v6 (R64 ASM) and v5 cartridges. It draws with WebGL (the board's OpenGL ES 2.0 renderer), or in software with <code>?gl=0</code>.
   &nbsp;<kbd>Arrows</kbd>/<kbd>WASD</kbd> move · <kbd>Z</kbd>/<kbd>Space</kbd> A · <kbd>X</kbd> B · <kbd>C</kbd> X · <kbd>V</kbd> Y ·
   <kbd>Enter</kbd> START · USB joysticks: players 1 to 4. You can also drop a .r64 onto the page.
 </div>
@@ -65,7 +65,8 @@
 <script>
 (async () => {
   const $ = id => document.getElementById(id);
-  const canvas = $('screen'), ctx = canvas.getContext('2d', { alpha: false }), logEl = $('log');
+  const canvas = $('screen'), logEl = $('log');
+  let ctx = null, gl = false;   // 2D context (software) or WebGL, drawn from C (glr.c)
   const log = (s, err) => {
     const l = document.createElement('div');
     l.textContent = s.replace(/\n$/, '');
@@ -79,6 +80,10 @@
   const cstr = s => M.stringToNewUTF8(s);
   const call = (fn, ...strs) => { const ps = strs.map(cstr); try { return fn(...ps); } finally { ps.forEach(p => M._free(p)); } };
   $('loading').hidden = true;
+  // WebGL first (the canvas cannot change kind later); ?gl=0 draws everything in software
+  if (!/[?&]gl=0\b/.test(location.search)) gl = !!call(M._r64w_gl_init, '#screen');
+  if (!gl) ctx = canvas.getContext('2d', { alpha: false });
+  canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); running = false; log('The browser took the GPU away (WebGL context lost): reload the page', true); });
 
   // ---------------- cartridges and saves ----------------
   let current = null, running = false, saveFile = '', saveKey = '', lastSave = '';
@@ -113,7 +118,7 @@
     const w = M._r64w_width(), h = M._r64w_height();
     canvas.width = w; canvas.height = h; canvas.style.aspectRatio = w + ' / ' + h;
     document.title = M.UTF8ToString(M._r64w_title()) + ' - Return64 Native';
-    log(`▶ "${M.UTF8ToString(M._r64w_title())}" (cartridge v${M._r64w_cart_version()}, ${w}x${h})`);
+    log(`▶ "${M.UTF8ToString(M._r64w_title())}" (cartridge v${M._r64w_cart_version()}, ${w}x${h}, ${M.UTF8ToString(M._r64w_renderer())})`);
     const m = M.UTF8ToString(M._r64w_message());
     if (m) log(m, true);
     step = 1000 / M._r64w_fps(); acc = 0; last = performance.now();
@@ -210,6 +215,7 @@
   // ---------------- loop: frames at a fixed rate ----------------
   let step = 1000 / 60, acc = 0, last = performance.now(), images = 0, cycles = 0, cycleCount = 0, slow = false, statT = last;
   function draw() {
+    if (gl) { M._r64w_present(canvas.width, canvas.height); return; }
     const ptr = M._r64w_fb();
     if (!ptr) return;
     const w = M._r64w_width(), h = M._r64w_height();

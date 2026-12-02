@@ -91,7 +91,7 @@
   </div>
   <aside>
     <div id="screenbox"><canvas id="screen" width="640" height="480" tabindex="0"></canvas></div>
-    <div id="status"><span>state <b id="sState">stopped</b></span><span>fps <b id="sFps">-</b></span><span>tris <b id="sTris">-</b></span><span>rom <b id="sRom">-</b></span></div>
+    <div id="status"><span>state <b id="sState">stopped</b></span><span>fps <b id="sFps">-</b></span><span>tris <b id="sTris">-</b></span><span>gpu <b id="sGpu">-</b></span><span>rom <b id="sRom">-</b></span></div>
     <div id="tabs"><button data-p="console" class="on">Console</button><button data-p="images">Images <span id="nImg"></span></button><button data-p="docs">Reference</button></div>
     <div id="console" class="pane on"></div>
     <div id="images" class="pane">
@@ -126,6 +126,7 @@ local m = sfx("music", 0.6, 1, true)   -- looped, until sfxstop(m)</pre>
 <script src="../src/sound.js"></script>
 <script src="../src/font.js"></script>
 <script src="../src/gpu.js"></script>
+<script src="../src/glr.js"></script>
 <script src="../src/io.js"></script>
 <script src="../src/machine.js"></script>
 <script src="examples.js"></script>

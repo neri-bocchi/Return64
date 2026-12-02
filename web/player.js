@@ -12,6 +12,7 @@
     onLog: (s) => console.log('[R64]', s),
     onWarn: (s) => console.warn('[R64]', s),
     onResize: () => fit(),
+    webgl: !/[?&]gl=0\b/.test(location.search),   // ?gl=0: draw everything in software
   });
   machine.attachCanvas(canvas);
   machine.input.attach(window);

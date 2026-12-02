@@ -51,6 +51,7 @@
     ['glLight', '(dx, dy, dz)', 'Direction towards the light', '3d'],
     ['glAmbient', '(a)', 'Ambient light 0..1', '3d'],
     ['glLit', '(on)', 'Turns lighting on/off', '3d'],
+    ['glSmooth', '(on)', 'Smooth shading (Gouraud): the light is computed per vertex and blended across each triangle. Edges sharper than 60° stay hard (cubes stay flat). Off by default', '3d'],
     ['glCull', '(on)', 'Turns back-face culling on/off', '3d'],
     ['glFog', '(near, far, c)', 'Linear fog (c = -1 turns it off)', '3d'],
     ['glIdent', '()', 'Resets the model transform', '3d'],

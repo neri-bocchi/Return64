@@ -155,6 +155,7 @@ The cost is **CPU only, just for issuing the command**. Triangles and pixels are
 |---|---|---|---|---|---|---|
 | **00** | `time` | 2 | | **47** | `glTexture` | 5 |
 | 01 | `frame` | 2 | | 48 | `glTexRepeat` | 5 |
+| | | | | 49 | `glSmooth` | 5 |
 | 02 | `fps` | 2 | | **50** | `glIdent` | 5 |
 | 03 | `print` | 10 + 1 per character | | 51 | `glPush` | 5 |
 | 04 | `savedata` | 100 | | 52 | `glPop` | 5 |

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Return64 Native - WebGL vs software</title>
+<style>
+  body { font: 14px monospace; background: #111; color: #ddd; margin: 16px; }
+  td, th { padding: 2px 10px; text-align: left; }
+  .ok { color: #6d6; } .bad { color: #f66; }
+  canvas { width: 320px; image-rendering: pixelated; margin: 4px; border: 1px solid #333; }
+</style>
+</head>
+<body>
+<h3>Native console (WebAssembly): WebGL against software</h3>
+<p>Each cartridge of <code>web/native/cartridges/</code> runs 120 frames in two instances of the console, one with WebGL and one in
+software. A pixel differs if a channel changes by more than 8; the limits are those of the native OpenGL test.</p>
+<table id="out"><tr><th>cartridge</th><th>different pixels</th><th>max diff</th><th>ms/frame sw</th><th>ms/frame gl</th><th></th></tr></table>
+<div id="shots"><canvas id="sw"></canvas><canvas id="gl"></canvas></div>
+<script src="../../web/native/r64n.js"></script>
+<script>
+(async function () {
+  const NAMES = ['01_hello', '02_tunnel', '03_forest', '04_platforms', '05_dungeon', '06_bounce', '07_road', '08_wrecker', '09_fortress', '10_rolo', '11_sound'];
+  const FRAMES = 120, results = [];
+  const S = await R64Native({ locateFile: f => '../../web/native/' + f, onPrint() {} });
+  const G = await R64Native({ locateFile: f => '../../web/native/' + f, onPrint() {} });
+  const str = (M, s) => M.stringToNewUTF8(s);
+  const hasGL = G._r64w_gl_init(str(G, '#gl'));
+  const out = document.getElementById('out');
+  function run(M, bytes) {
+    M.FS.writeFile('/c.r64', bytes);
+    if (M._r64w_load(str(M, '/c.r64'), str(M, '/save.sav')) < 0) throw new Error(M.UTF8ToString(M._r64w_message()));
+    const t0 = performance.now();
+    for (let i = 0; i < FRAMES; i++) { if (M._r64w_frame() < 0) break; }
+    const p = M._r64w_image(), w = M._r64w_width(), h = M._r64w_height();
+    const ms = (performance.now() - t0) / FRAMES;
+    return { ms, w, h, px: new Uint8Array(M.HEAPU8.buffer, p, w * h * 4).slice() };
+  }
+  for (const n of NAMES) {
+    const bytes = new Uint8Array(await (await fetch('../../web/native/cartridges/' + n + '.r64')).arrayBuffer());
+    let a, b, err = '';
+    try { a = run(S, bytes); b = run(G, bytes); } catch (e) { err = String(e.message || e); }
+    let diff = 0, worst = 0, pct = 100;
+    if (a && b) {
+      for (let i = 0; i < a.w * a.h; i++) {
+        let d = 0;
+        for (let k = 0; k < 3; k++) d = Math.max(d, Math.abs(a.px[i * 4 + k] - b.px[i * 4 + k]));
+        if (d > 8) diff++;
+        if (d > worst) worst = d;
+      }
+      pct = 100 * diff / (a.w * a.h);
+    }
+    const ok = !err && hasGL && pct <= (n === '09_fortress' ? 2 : 1);
+    results.push({ n, pct, worst, ok, err });
+    const tr = out.insertRow();
+    tr.innerHTML = `<td>${n}</td><td>${pct.toFixed(2)} %</td><td>${worst}</td><td>${a ? a.ms.toFixed(2) : '-'}</td><td>${b ? b.ms.toFixed(2) : '-'}</td><td class="${ok ? 'ok' : 'bad'}">${ok ? 'ok' : err || (hasGL ? 'differs' : 'no WebGL')}</td>`;
+    await new Promise(r => setTimeout(r, 0));
+  }
+  globalThis.glResults = results;
+  document.title = 'done ' + results.filter(r => r.ok).length + '/' + results.length;
+})();
+</script>
+</body>
+</html>

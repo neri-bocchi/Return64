@@ -44,15 +44,15 @@ r64n-headless: $(SRC) $(HDR) $(LUA_OBJ)
 
 # ---- WebAssembly: the same console in the browser (needs Emscripten) ----
 WEB_OUT = ../web/native
-WEB_SRC = src/web.c src/console.c src/gpu.c src/cart.c src/wav.c src/png.c src/jpeg.c src/model.c src/r64asm.c
-WEB_EXPORTS = _r64w_load,_r64w_frame,_r64w_message,_r64w_title,_r64w_fb,_r64w_width,_r64w_height,_r64w_fps,_r64w_cart_version,_r64w_cycles,_r64w_budget,_r64w_memory,_r64w_vram,_r64w_slow,_r64w_tris,_r64w_tris_budget,_r64w_set_fps,_r64w_buttons,_r64w_keys,_r64w_type,_r64w_pads,_r64w_key_name,_r64w_audio_rate,_r64w_audio,_malloc,_free
+WEB_SRC = src/web.c src/glr.c src/console.c src/gpu.c src/cart.c src/wav.c src/png.c src/jpeg.c src/model.c src/r64asm.c
+WEB_EXPORTS = _r64w_load,_r64w_frame,_r64w_message,_r64w_title,_r64w_fb,_r64w_width,_r64w_height,_r64w_fps,_r64w_cart_version,_r64w_cycles,_r64w_budget,_r64w_memory,_r64w_vram,_r64w_slow,_r64w_tris,_r64w_tris_budget,_r64w_set_fps,_r64w_buttons,_r64w_keys,_r64w_type,_r64w_pads,_r64w_key_name,_r64w_audio_rate,_r64w_audio,_r64w_gl_init,_r64w_renderer,_r64w_present,_r64w_image,_malloc,_free
 
 web: $(WEB_OUT)/r64n.js cartridges-web
 
 $(WEB_OUT)/r64n.js: $(WEB_SRC) $(HDR) $(LUA_SRC)
 	@mkdir -p $(WEB_OUT)
 	emcc -O3 -std=gnu99 -w -DLUA_COMPAT_5_2 -D_DEFAULT_SOURCE -Ilua -o $@ $(WEB_SRC) $(LUA_SRC) \
-	  -sMODULARIZE=1 -sEXPORT_NAME=R64Native -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=33554432 \
+	  -sMODULARIZE=1 -sEXPORT_NAME=R64Native -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=33554432 -sMIN_WEBGL_VERSION=1 -sMAX_WEBGL_VERSION=1 \
 	  -sEXPORTED_FUNCTIONS=$(WEB_EXPORTS) \
 	  -sEXPORTED_RUNTIME_METHODS=FS,HEAPU8,HEAPU32,HEAPF32,UTF8ToString,stringToNewUTF8 -sENVIRONMENT=web
 

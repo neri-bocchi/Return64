@@ -17,7 +17,7 @@ The specification is **frozen**: it is not changed to make room for a game. Ther
 | Meshes | up to **512**, of up to **20,000 triangles** each |
 | Screen | up to **640×480** (4:3). Each game can ask for less (`-- res: 320x240`) |
 | Colors | **32-bit `0xRRGGBBAA`**: 8 bits per channel plus **alpha 0-255** with blending everywhere (2D, images, text, 3D). Light and fog in 3D |
-| 3D | z-buffer, flat per-face shading, perspective-correct textures with crisp pixels, linear fog, billboards |
+| 3D | z-buffer, flat per-face shading or smooth per-vertex shading (Gouraud, `glSmooth`, normals averaged across edges under 60°), perspective-correct textures with crisp pixels, linear fog per face, billboards |
 | Frames | **60** per second (or 30 with `-- fps: 30`) |
 | Sound | **8 voices**: square, triangle, sawtooth, sine and noise, or a recorded sound |
 | Recorded sounds | up to **64 per cartridge** (from `.wav`), mono, 4,000 to 48,000 Hz, 8 or 16 bits, **8 MB** of samples in total |

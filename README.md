@@ -4,6 +4,7 @@ Return64 is a fantasy virtual console with simple 3D. Games are written in **Lua
 into **`.r64` cartridges**. The same cartridge runs in two consoles:
 
 - **Web** (`src/`, JavaScript): a player and an IDE in the browser, light enough for an Android phone with 2 GB of RAM.
+  It draws the 3D with WebGL when the browser has it, and in software when not.
 - **Native** (`native/`, C + SDL2): a real program with official Lua 5.3 embedded, made to be the console
   itself on an Orange Pi Zero 3 that boots straight into it. It also runs on macOS and Linux, and in the
   browser as WebAssembly.
@@ -20,7 +21,7 @@ into **`.r64` cartridges**. The same cartridge runs in two consoles:
 |---|---|
 | Screen | 640×480 (4:3) by default and at most; each game can ask for a smaller one with `-- res: 320x240` |
 | Colors | 32-bit `0xRRGGBBAA` (8 bits per channel) with alpha 0-255 and blending, like Vircon32 |
-| Rendering | Z-buffer, flat shading, perspective-correct textures, fog, near-plane clipping, billboards and alpha blending |
+| Rendering | Z-buffer, flat or smooth (Gouraud, `glSmooth`) shading, perspective-correct textures, fog, near-plane clipping, billboards and alpha blending |
 | 3D primitives | `glCube`, `glPlane`, `glPyramid`, `glSphere`, `glCyl`, `glTri`, `glLine`, `glSpr`, custom meshes (`glMkMesh`) and `.glb` models (`glModel`) |
 | CPU | **R64 CPU** at 12 MHz: **200,000 cycles per frame** at 60 fps. Every Lua instruction and every console function costs cycles (see [The R64 CPU](#the-r64-cpu)) |
 | RAM | 16 MB for the game's Lua data (enforced by the native console) |
@@ -41,11 +42,11 @@ rules of the specification are in [`SPEC.md`](SPEC.md).
 
 | | Web console | Native console |
 |---|---|---|
-| Where | `src/`, `web/player.html`, `web/ide.html`, `cli/r64.js` | `native/` (`r64n`), and `web/native/` as WebAssembly |
+| Where | `src/`, `web/player.html`, `web/ide.html`, `cli/r64.js` | `native/` (`r64n`), and `web/native/` as WebAssembly (with WebGL) |
 | Lua | Own Lua 5.3 compiler: Lua is translated to JavaScript when the cartridge is loaded | Official Lua 5.3.6, whose bytecode is translated to **R64 ASM** |
 | Builds | `.r64` v5: the Lua source code travels in the cartridge (the IDE can open it again) | `.r64` v6: only R64 ASM, without the source code (`--source` makes a v5) |
 | Runs | v5 and v6 (v6 with its own R64 CPU interpreter, `src/r64vm.js`) | v5 and v6 (v5 is compiled with the official Lua when it loads) |
-| Drawing | Software rasterizer in JavaScript: the browser only receives a 1.9 MB framebuffer per frame, so it works on very modest GPUs (no WebGL) | **OpenGL** (ES 2.0 on the board, 2.1 on macOS) and the same software rasterizer, in C, as the reference. The tests check that both give the same image |
+| Drawing | **WebGL** (`src/glr.js`, a port of the native OpenGL renderer) when the browser has it, and the software rasterizer in JavaScript when not (or with `?gl=0`). Both give the same image (`test/web/gl.html` compares them) | **OpenGL** (ES 2.0 on the board, 2.1 on macOS) and the same software rasterizer, in C, as the reference. The tests check that both give the same image |
 | CPU budget | Measured and reported, but a frame that goes over is **not** held back | **Enforced**: the game pauses in the middle of the frame and goes on in the next one (it slows down, like a real console) |
 | RAM | No limit | 16 MB: going over gives "not enough memory" |
 | Numbers | `10 / 2` prints `5` | `10 / 2` prints `5.0`, like any Lua 5.3 |
@@ -193,6 +194,23 @@ How it works:
 - **Light and fog:** computed once per texture color and triangle, so a lit texture costs almost the same as an unlit one.
 - **Size:** textures of 8, 16, 32 or 64 pixels per side are advisable, because they repeat faster.
 - **Cost:** in the dungeon, switching to textures raised the time from ~0.75 ms to ~1.1 ms per frame on a PC.
+
+### Smooth shading (Gouraud)
+
+```lua
+glSmooth(true)               -- the light is computed per vertex and blended across each triangle
+glSphere(RED)                -- round instead of faceted
+glCube(ORANGE)               -- edges sharper than 60° stay hard: a cube looks the same
+glMesh(CAR)                  -- also glMkMesh meshes and .glb models
+glSmooth(false)              -- back to flat (the default)
+```
+
+- **Normals:** the console computes them itself, the first time a mesh is drawn smooth: each corner takes the average of
+  the faces that share its position and are less than 60° apart from its own. Nothing changes in the meshes or the cartridge.
+- **What changes:** only the light (`glLight`, `glAmbient`). Fog is still per triangle, and without light (`glLit(false)`) smooth
+  and flat look the same. Billboards and lines are not affected.
+- **Cost:** `glSmooth` costs 5 cycles; the triangles cost the same CPU and GPU budget as flat ones. With WebGL or OpenGL it is free;
+  the software renderer is somewhat slower on smooth triangles, especially textured ones.
 
 ### 3D models (.glb)
 
@@ -352,6 +370,7 @@ The full reference of the console functions, the constants and the colors is in
 | `src/model.js` | `.glb` models: conversion (mesh, texture atlas and animation), their place in the cartridge and `glModel` |
 | `src/sound.js` | `.wav` sounds: import (to mono, 8 or 16 bits) and their place in the cartridge |
 | `src/gpu.js` / `font.js` | Framebuffer, 2D, sprites, 3D pipeline and 3×5 font |
+| `src/glr.js` | WebGL renderer: the 3D goes to the real GPU and the 2D is composited as a layer (port of `native/src/glr.c`) |
 | `src/io.js` | Keyboard, touch, gamepad and WebAudio audio |
 | `src/machine.js` | Ties everything together: console functions, fixed-step loop and saving |
 | `web/` | Player (`player.*`) and IDE (`ide.*`) |

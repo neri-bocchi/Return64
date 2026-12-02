@@ -198,6 +198,24 @@ if command -v node >/dev/null 2>&1; then
     *"line 8): strict mode: the frame went over the GPU budget (102000 of 100000"*) pass ;; *) fail "strict mode in the web version" ;; esac
 fi
 
+# glSmooth (Gouraud): a BIOS service (0x49, 5 cycles like glLit), off by default; with a 60-degree crease the cube
+# stays flat, the sphere gets smooth, and without lighting it changes nothing
+printf -- 'glSmooth(true)\n' > "$T/sm.lua"
+if $R build "$T/sm.lua" -o "$T/sm.r64" >/dev/null && $R dump "$T/sm.r64" | grep -q "SYS   glSmooth"; then pass; else fail "glSmooth is a BIOS service"; fi
+printf -- 'function update() for i = 1, 1000 do glSmooth(i %% 2 == 0) end print(cpuuse()) end\n' > "$T/smc.lua"
+printf -- 'function update() for i = 1, 1000 do glLit(i %% 2 == 0) end print(cpuuse()) end\n' > "$T/litc.lua"
+if [ "$($R test "$T/smc.lua" --frames 1 2>/dev/null | head -1)" = "$($R test "$T/litc.lua" --frames 1 2>/dev/null | head -1)" ]; then pass; else fail "glSmooth costs the same as glLit"; fi
+shape() {   # shape() <file> <primitive> <lines before drawing>
+  printf -- 'function draw() cls(0x203040FF) glCam(0, 1.5, -3, 0, 0, 0) %s glTurn(0.4, 0.7, 0) glSize(1.6) %s(ORANGE) end\n' "$3" "$2" > "$T/$1.lua"
+  $R test "$T/$1.lua" --frames 1 --png "$T/$1.png" >/dev/null 2>&1
+}
+shape cube_flat glCube ''; shape cube_smooth glCube 'glSmooth(true)'
+shape sph_flat glSphere ''; shape sph_smooth glSphere 'glSmooth(true)'
+shape sph_unlit glSphere 'glLit(false)'; shape sph_unlit_smooth glSphere 'glLit(false) glSmooth(true)'
+if cmp -s "$T/cube_flat.png" "$T/cube_smooth.png"; then pass; else fail "glSmooth: a cube keeps its hard edges"; fi
+if [ -s "$T/sph_smooth.png" ] && ! cmp -s "$T/sph_flat.png" "$T/sph_smooth.png"; then pass; else fail "glSmooth: a sphere gets smooth"; fi
+if [ -s "$T/sph_unlit.png" ] && cmp -s "$T/sph_unlit.png" "$T/sph_unlit_smooth.png"; then pass; else fail "glSmooth without lighting changes nothing"; fi
+
 # 6. examples: 300 frames without errors
 for f in ../examples/*.lua; do
   output=$($R test "$f" --frames 300 --press A,RIGHT,UP 2>&1)
@@ -207,6 +225,10 @@ done
 # OpenGL renderer: each example must look the same as with the software renderer (up to 1% different pixels,
 # because of triangle edges). Needs r64n with SDL and a GPU: if there is none, it is skipped.
 if [ -x ./r64n ] && command -v node >/dev/null 2>&1 && ./r64n test tests/gpu.lua --frames 1 --gpu >/dev/null 2>&1; then
+  # Gouraud: smooth primitives, a big mesh from a GPU buffer, a textured sphere and a face seen from behind
+  ./r64n test tests/smooth_scene.lua --img tests/colors --frames 2 --png "$T/smooth-sw.png" >/dev/null 2>&1
+  ./r64n test tests/smooth_scene.lua --img tests/colors --frames 2 --gpu --png "$T/smooth-gl.png" >/dev/null 2>&1
+  if node tests/compare.js "$T/smooth-sw.png" "$T/smooth-gl.png" 1 >/dev/null; then pass; else fail "OpenGL renderer differs from software: glSmooth"; fi
   for f in ../examples/*.lua tests/engine.lua; do
     n=$(basename "$f" .lua)
     ./r64n test "$f" --frames 120 --png "$T/$n-sw.png" >/dev/null 2>&1
@@ -233,6 +255,20 @@ if [ -e ../test/alpha.lua ] && [ -e ../test/alpha.png ]; then
   fi
 else
   echo "(no ../test/alpha.lua yet: skipping the cross-check with the web version)"
+fi
+
+# the shared Gouraud test program (../test/smooth.lua, made by the web version): the native software renderer
+# draws almost the same image as the web one (float precision), and OpenGL too
+if [ -e ../test/smooth.lua ] && [ -e ../test/smooth.png ] && command -v node >/dev/null 2>&1; then
+  simg=""; [ -d ../test/smooth ] && simg="--img ../test/smooth"
+  $R test ../test/smooth.lua $simg --frames 30 --png "$T/smooth2-sw.png" >/dev/null 2>&1
+  if node tests/compare.js ../test/smooth.png "$T/smooth2-sw.png" 1 >/dev/null; then pass; else fail "smooth: the native software image differs from the web one"; fi
+  if [ -x ./r64n ] && ./r64n test tests/gpu.lua --frames 1 --gpu >/dev/null 2>&1; then
+    ./r64n test ../test/smooth.lua $simg --frames 30 --gpu --png "$T/smooth2-gl.png" >/dev/null 2>&1
+    if node tests/compare.js "$T/smooth2-sw.png" "$T/smooth2-gl.png" 1 >/dev/null; then pass; else fail "smooth: OpenGL differs from software"; fi
+  fi
+else
+  echo "(no ../test/smooth.lua yet: skipping the Gouraud cross-check with the web version)"
 fi
 
 rm -rf "$T"

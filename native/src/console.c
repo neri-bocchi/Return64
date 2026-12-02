@@ -504,6 +504,7 @@ static int f_glFov(lua_State *L) { gpu_fov(&CON(L)->gpu, fnum(L, 1, 60)); return
 static int f_glLight(lua_State *L) { gpu_light(&CON(L)->gpu, fnum(L, 1, 0), fnum(L, 2, 1), fnum(L, 3, 0)); return 0; }
 static int f_glAmbient(lua_State *L) { float a = fnum(L, 1, 0.35); CON(L)->gpu.ambient = a < 0 ? 0 : a > 1 ? 1 : a; return 0; }
 static int f_glLit(lua_State *L) { CON(L)->gpu.lighting = lua_toboolean(L, 1); return 0; }
+static int f_glSmooth(lua_State *L) { CON(L)->gpu.smooth = lua_toboolean(L, 1); return 0; }
 static int f_glCull(lua_State *L) { CON(L)->gpu.culling = lua_toboolean(L, 1); return 0; }
 /* glFog(near, far, c): a negative c (or none) turns the fog off; only the RGB of c is used */
 static int f_glFog(lua_State *L) {
@@ -562,7 +563,7 @@ static int f_glMkMesh(lua_State *L) {
     return luaL_error(L, "%s", m);
   }
   UserMesh *m = &c->meshes[c->nmeshes];
-  m->n = nt; m->t = malloc(sizeof(float) * 9 * nt); m->cols = malloc(sizeof(uint32_t) * (size_t)nt); m->uv = NULL; m->img = 0;
+  m->n = nt; m->t = malloc(sizeof(float) * 9 * nt); m->cols = malloc(sizeof(uint32_t) * (size_t)nt); m->uv = NULL; m->sn = NULL; m->img = 0;
   for (int i = 0; i < nt; i++) {
     for (int j = 0; j < 10; j++) {
       lua_rawgeti(L, 1, i * 10 + j + 1);
@@ -591,8 +592,8 @@ static int f_glMesh(lua_State *L) {
   Gpu *g = &c->gpu;
   int on = g->tex_on, rx = g->trx, ry = g->try_, rw = g->trw, rh = g->trh, p2 = g->tpow2; const GpuImage *tx = g->tex; float ru = g->tru, rv = g->trv;
   if (m->img) { char err[160]; gpu_texture(g, m->img, 0, err); }
-  if (lua_type(L, 2) == LUA_TNUMBER) gpu_draw(g, m->t, m->uv, m->n, color(L, 2, 0), NULL);
-  else gpu_draw(g, m->t, m->uv, m->n, 0, m->cols);
+  if (lua_type(L, 2) == LUA_TNUMBER) gpu_draw(g, m->t, m->uv, m->n, color(L, 2, 0), NULL, &m->sn);
+  else gpu_draw(g, m->t, m->uv, m->n, 0, m->cols, &m->sn);
   if (m->img) { g->tex_on = on; g->tex = tx; g->trx = rx; g->try_ = ry; g->trw = rw; g->trh = rh; g->tpow2 = p2; g->tru = ru; g->trv = rv; }
   return 0;
 }
@@ -637,7 +638,7 @@ static int f_glModel(lua_State *L) {
   int first = c->nmeshes + 1;
   for (int f = 0; f < mo->frames; f++) {
     UserMesh *m = &c->meshes[c->nmeshes++];
-    m->n = mo->nt; m->img = img;
+    m->n = mo->nt; m->img = img; m->sn = NULL;
     m->t = malloc(sizeof(float) * 9 * (size_t)mo->nt);
     model_frame(mo, f, scale, rotate, m->t);
     m->cols = malloc(sizeof(uint32_t) * (size_t)mo->nt);   /* the model's palette colors */
@@ -786,7 +787,7 @@ static const luaL_Reg NATIVES[] = {
   {"cls", f_cls}, {"pset", f_pset}, {"pget", f_pget}, {"line", f_line}, {"rect", f_rect}, {"rectf", f_rectf},
   {"circ", f_circ}, {"circf", f_circf}, {"tri", f_tri}, {"text", f_text}, {"font", f_font}, {"rgb", f_rgb}, {"sprdef", f_sprdef}, {"spr", f_spr},
   {"image", f_image}, {"imgsize", f_imgsize}, {"grid", f_grid}, {"blit", f_blit}, {"tile", f_tile}, {"sspr", f_sspr},
-  {"glCam", f_glCam}, {"glFov", f_glFov}, {"glLight", f_glLight}, {"glAmbient", f_glAmbient}, {"glLit", f_glLit}, {"glCull", f_glCull},
+  {"glCam", f_glCam}, {"glFov", f_glFov}, {"glLight", f_glLight}, {"glAmbient", f_glAmbient}, {"glLit", f_glLit}, {"glSmooth", f_glSmooth}, {"glCull", f_glCull},
   {"glFog", f_glFog}, {"glIdent", f_glIdent}, {"glPush", f_glPush}, {"glPop", f_glPop}, {"glMove", f_glMove}, {"glTurn", f_glTurn},
   {"glSize", f_glSize}, {"glCube", f_glCube}, {"glPlane", f_glPlane}, {"glPyramid", f_glPyramid}, {"glSphere", f_glSphere},
   {"glCyl", f_glCyl}, {"glTri", f_glTri}, {"glTriT", f_glTriT}, {"glLine", f_glLine}, {"glSpr", f_glSpr}, {"glTile", f_glTile},
@@ -1034,7 +1035,7 @@ void console_free(Console *c) {
   }
   free(c->cmap);
   for (int i = 0; i < 256; i++) { free(c->sprite_px[i]); free(c->sprite_idx[i]); }
-  for (int i = 0; i < c->nmeshes; i++) { free(c->meshes[i].t); free(c->meshes[i].uv); free(c->meshes[i].cols); }
+  for (int i = 0; i < c->nmeshes; i++) { free(c->meshes[i].t); free(c->meshes[i].uv); free(c->meshes[i].cols); free(c->meshes[i].sn); }
   free(c->vram);
   gpu_free(&c->gpu);
 }

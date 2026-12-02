@@ -62,6 +62,7 @@ end
     onWarn: (s) => print(s, 'err'),
     onError: (e) => { reportError(e); updateStatus(); },
     onResize: (w, h) => { $('screen').style.aspectRatio = w + ' / ' + h; },
+    webgl: !/[?&]gl=0\b/.test(location.search),   // ?gl=0: draw everything in software
   });
   machine.attachCanvas($('screen'));
   machine.input.attach(window);
@@ -115,6 +116,8 @@ end
     $('sState').textContent = machine.error ? 'error' : machine.running ? 'running' : 'stopped';
     $('sFps').textContent = machine.running ? machine.measuredFps : '-';
     $('sTris').textContent = machine.running ? machine.gpu.tris : '-';
+    $('sGpu').textContent = machine.gpu.hw ? 'WebGL' : 'software';
+    $('sGpu').title = machine.renderer();
   }
   setInterval(updateStatus, 500);
 

@@ -68,7 +68,7 @@ make test            # automated tests
 ```
 
 **Renderers:** `r64n run` draws with **OpenGL** (ES 2.0 on Linux and on the board, 2.1 on macOS) if there is a GPU, and in software otherwise. Both give the same image: the software renderer is the reference, and the tests compare the two (`tests/compare.js`, up to 1 % different pixels because of triangle edges).
-- **3D** goes to the GPU: each mesh is uploaded once and a *shader* computes per-face light and fog, back-face culling and textures with crisp pixels, with the same formulas as the software renderer.
+- **3D** goes to the GPU: each mesh is uploaded once and a *shader* computes per-face light and fog, back-face culling and textures with crisp pixels, with the same formulas as the software renderer. With `glSmooth(true)` (Gouraud) the light is computed per vertex with the smooth normal of each corner (edges sharper than 60° stay hard) and interpolated; the vertices carry both normals, so it costs the GPU nothing extra.
 - Small meshes (up to 64 triangles: floors, walls, cubes) are batched and drawn at once; the renderer remembers the OpenGL state already set and only changes what is needed. Small GPUs, like the board's Mali, suffer a lot with each separate draw call.
 - **Alpha:** textures are uploaded as RGBA, each triangle carries an RGBA color, pixels with alpha 0 are dropped (no color, no depth) and the rest blend with depth writes on, like the software renderer. Games draw translucent things last, back to front. Palette cartridges draw with blending off, exactly as before.
 - **2D** (text, rectangles, sprites) is still drawn in software into a transparent layer (premultiplied alpha), which is composited over the image in the order the game drew. Only the drawn areas are uploaded to the GPU (in bands of 16 rows): a HUD at the bottom moves a third of the screen, not the whole screen.
@@ -80,7 +80,7 @@ make test            # automated tests
   ```
 - Only known difference: a triangle that is entirely farther than the end of the fog is not drawn by the software renderer, while OpenGL paints it with the fog color. It only shows if the background is not the fog color.
 
-**In the browser (WebAssembly):** `make web` builds this same console with Emscripten into `../web/native/`, together with the examples as v6 cartridges. With the local server (`npm run serve`) it opens at `http://localhost:8064/web/native/`; `?rom=cartridges/06_bounce.r64` opens another game. It is the same C: official Lua 5.3, R64 CPU with its cycles and slowdown, 16 MB of RAM, 64 MB of VRAM, keyboard, 4 joysticks, sound and saves (in the browser).
+**In the browser (WebAssembly):** `make web` builds this same console with Emscripten into `../web/native/`, together with the examples as v6 cartridges. With the local server (`npm run serve`) it opens at `http://localhost:8064/web/native/`; `?rom=cartridges/06_bounce.r64` opens another game. It is the same C: official Lua 5.3, R64 CPU with its cycles and slowdown, 16 MB of RAM, 64 MB of VRAM, keyboard, 4 joysticks, sound and saves (in the browser). It draws with WebGL through the same OpenGL ES 2.0 renderer as the board (`src/glr.c`), or in software with `?gl=0` or when the browser has no WebGL; `test/web/native-gl.html` checks that both give the same image.
 
 **Controls:**
 - **Player 1:** the keyboard (arrows or WASD; A = Z/Space; B = X; X = C; Y = V; START = Enter) and the first joystick.

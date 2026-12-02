@@ -191,6 +191,7 @@ A face is visible if its vertices go clockwise as seen from the camera.
 | `glLight(dx, dy, dz)` | Direction towards the light |
 | `glAmbient(a)` | Ambient light, from 0 to 1 |
 | `glLit(on)` | Turns lighting on or off |
+| `glSmooth(on)` | Smooth shading (Gouraud): the light is computed at each vertex and blended across the triangle, so spheres and curved meshes look round. Edges sharper than 60° stay hard (a cube looks the same). It applies to primitives, `glTri`, `glMkMesh` and `glModel` meshes; billboards and lines are not affected. Off by default |
 | `glCull(on)` | Turns back-face culling on or off |
 | `glFog(near, far, c)` | Linear fog. With `c = -1` it is turned off |
 | `glProject(x, y, z)` | Projects a point onto the screen and returns `sx, sy, z`, or `nil` if it is behind the camera |

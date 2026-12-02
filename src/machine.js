@@ -50,6 +50,8 @@
     constructor(opts) {
       opts = opts || {};
       this.gpu = new R64.GPU(R64.SCREEN_W, R64.SCREEN_H);
+      this.seed = opts.seed;               // seed of math.random (tests: the same game every time)
+      this.webgl = opts.webgl !== false;   // draw the 3D with WebGL when the browser can (false: always software)
       this.input = opts.input || new R64.Input();
       this.audio = opts.audio || new R64.Audio();
       this.storage = opts.storage || (typeof localStorage !== 'undefined' ? localStorage : memStorage());
@@ -84,13 +86,33 @@
     cpuNow() { return (this.cpuAcc + (this.callBudget - L().S.b)) / (R64.CPU_HZ / this.fps); }
     gpuNow() { return this.gpu.sent / R64.GPU_TRIS_FRAME; }
 
+    // The screen. With WebGL (glr.js) the 3D is drawn by the real GPU; otherwise everything is drawn in software
+    // and copied to a 2D canvas. The choice is made once per canvas (a canvas cannot change its kind of context).
     attachCanvas(canvas) {
+      const first = this.canvas !== canvas;
       this.canvas = canvas;
       canvas.width = this.gpu.w;
       canvas.height = this.gpu.h;
-      this.ctx2d = canvas.getContext('2d', { alpha: false });
-      this.imageData = new ImageData(this.gpu.pixels, this.gpu.w, this.gpu.h);
+      if (first) {
+        this.gl = null; this.ctx2d = null;
+        if (this.webgl && R64.GLR && R64.GLR.supported()) this.gl = canvas.getContext('webgl', R64.GLR.OPTIONS);
+        if (this.gl) {
+          // the browser can take the GPU away (phone in the background): software until it gives it back
+          canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); this.glLost = true; this.gpu.hw = null; });
+          canvas.addEventListener('webglcontextrestored', () => { this.glLost = false; this.attachGL(); this.gpu.cls(0); });
+        } else this.ctx2d = canvas.getContext('2d', { alpha: false });
+      }
+      if (this.gl) this.attachGL();
+      else this.imageData = new ImageData(this.gpu.pixels, this.gpu.w, this.gpu.h);
     }
+    attachGL() {
+      if (this.glGpu && this.glGpu !== this.gpu && !this.glLost) this.glGpu.detachGL();   // the GPU of the previous resolution
+      this.glGpu = this.gpu;
+      if (this.glLost) return;
+      try { this.gpu.attachGL(this.gl); } catch (e) { this.gpu.hw = null; if (this.onWarn) this.onWarn('WebGL: ' + e.message); }
+    }
+    // 'WebGL - <GPU>' or 'software'
+    renderer() { return this.gpu.hw ? this.gpu.hw.info : 'software'; }
 
     // Console functions seen by the Lua program
     natives() {
@@ -145,6 +167,7 @@
         glLight: (x, y, z) => { g.setLight(x, y, z); },
         glAmbient: (a) => { g.ambientK = Math.max(0, Math.min(1, num(a, 0.35))); },
         glLit: (on) => { g.lighting = truthy(on); },
+        glSmooth: (on) => { g.smooth = truthy(on); },
         glCull: (on) => { g.culling = truthy(on); },
         glFog: (n, f, c) => { g.setFog(n, f, c); },
         glIdent: () => { g.ident(); },
@@ -247,7 +270,7 @@
       this.frameCount = 0;
 
       const Lua = L();
-      const rt = Lua.createRuntime({ print: s => this.onLog(s) });
+      const rt = Lua.createRuntime({ print: s => this.onLog(s), seed: this.seed });
       this.rt = rt;
       const G = rt.G;
       const nat = this.natives();
@@ -406,7 +429,8 @@
     }
 
     present() {
-      if (this.ctx2d) this.ctx2d.putImageData(this.imageData, 0, 0);
+      if (this.gpu.hw) this.gpu.hw.present(this.canvas.width, this.canvas.height);
+      else if (this.ctx2d) this.ctx2d.putImageData(this.imageData, 0, 0);
     }
 
     // Advances n frames without real time (tests, headless mode)

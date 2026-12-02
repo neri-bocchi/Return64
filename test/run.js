@@ -981,6 +981,47 @@ check('rgba: test/alpha.lua matches test/alpha.png (shared with the native versi
   eq(logs, [`${0xFF8000FF}\t${0xFF800040}\t${0x00FF0100}\ttrue`, `${0xFFFFFFFF}\t255\t${0xFF0000FF}\t0\t${0x55AAFFFF}`, '16744703\t2155823359\t0\t893802751']);
 });
 
+// ---------- smooth shading (glSmooth, Gouraud) ----------
+// renders one frame of draw code (with the 8x8 checker as image "checker") and returns the screen
+function smoothShot(body) {
+  const images = loadImageDir(path.join(__dirname, 'smooth'), R64);
+  const { m } = rgbaRun(`C = image("checker")\nfunction draw() cls(BLACK) glCam(0, 1, -4, 0, 0, 0) glLight(-0.6, 1, -0.5) ${body} end`, 1, images);
+  return Buffer.from(m.gpu.pixels);
+}
+check('smooth: glSmooth is BIOS service 0x49 (5 cycles), off by default', () => {
+  eq([R64.R64VM.BIOS_NUM.glSmooth, R64.R64VM.BIOS[0x49][1]], [0x49, 5]);
+  eq(smoothShot('glSphere(RED)').equals(smoothShot('glSmooth(false) glSphere(RED)')), true);
+});
+check('smooth: spheres change, cubes (60° crease) and unlit shapes do not', () => {
+  eq(smoothShot('glSmooth(true) glSphere(RED)').equals(smoothShot('glSphere(RED)')), false);
+  eq(smoothShot('glSmooth(true) glTurn(0.4, 0.5, 0) glCube(ORANGE) glPyramid(SKY)').equals(smoothShot('glTurn(0.4, 0.5, 0) glCube(ORANGE) glPyramid(SKY)')), true);
+  eq(smoothShot('glLit(false) glSmooth(true) glSphere(RED)').equals(smoothShot('glLit(false) glSphere(RED)')), true);
+  eq(smoothShot('glSmooth(true) glTri(0, 0, 0, 1, 1, 0, 1, 0, 0, RED)').equals(smoothShot('glTri(0, 0, 0, 1, 1, 0, 1, 0, 0, RED)')), true);
+});
+check('smooth: vertex normals of a mesh (shared corners averaged, sharp edges kept)', () => {
+  const g = new R64.GPU(64, 64);
+  // two triangles folded 30° along a shared edge (smoothed) and one at 90° (kept flat)
+  const t = Float32Array.of(0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, -1, 0, -0.5773503, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0);
+  const v = g.vnormals(t), n = Array.from(v.n, x => Math.round(x * 1000) / 1000);
+  eq(Array.from(v.flat), [0, 0, 1]);
+  eq(n.slice(0, 3), n.slice(9, 12));        // corner (0,0,0) of the first two triangles: the same averaged normal
+  eq(n.slice(18, 21), [-1, 0, 0]);          // the third one keeps its face normal
+});
+check('smooth: textured, translucent and near-clipped triangles', () => {
+  const tex = smoothShot('glSmooth(true) glTexture(C) glCube() glTexture(nil)');
+  eq(tex.equals(smoothShot('glSmooth(true) glCube()')), false);
+  smoothShot('glSmooth(true) glCam(0, 0, 0, 0, 0, 1) glSize(3) glSphere(0xFF000080) glTexture(C) glSphere()');   // the camera is inside
+});
+check('smooth: test/smooth.lua matches test/smooth.png (shared with the native version)', () => {
+  const src = fs.readFileSync(path.join(__dirname, 'smooth.lua'), 'utf8');
+  const images = loadImageDir(path.join(__dirname, 'smooth'), R64);
+  const m = new R64.Machine({ onLog: () => {}, onError: () => {} });
+  m.load(R64.decodeROM(R64.encodeROM(R64.compile(src, { images }))));
+  m.runFrames(1);
+  if (m.error) throw m.error;
+  samePNG(m, path.join(__dirname, 'smooth.png'));
+});
+
 // ---------- recorded sounds (.wav) ----------
 const sndDir = path.join(__dirname, '..', 'native', 'tests', 'sound');
 function wavBytes(rate, ch, bits, n, fmt) {

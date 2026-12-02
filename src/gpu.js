@@ -42,7 +42,7 @@
   }
 
   // Blends the source color s (framebuffer format) with alpha a (1-254) over the destination d.
-  // Exact rounding of /255; the result is opaque (the screen always is).
+  // Exact rounding of /255; over the screen the result is opaque (the screen always is).
   function blend(d, s, a) {
     const ia = 255 - a;
     let t = (s & 255) * a + (d & 255) * ia + 128;
@@ -51,7 +51,9 @@
     const g = (t + (t >> 8)) >> 8;
     t = ((s >>> 16) & 255) * a + ((d >>> 16) & 255) * ia + 128;
     const b = (t + (t >> 8)) >> 8;
-    return 0xFF000000 | (b << 16) | (g << 8) | r;
+    t = 255 * a + (d >>> 24) * ia + 128;     // over an opaque screen it stays 255; over the transparent 2D layer
+    const al = (t + (t >> 8)) >> 8;          // of the WebGL renderer it builds premultiplied alpha (like gpu.c)
+    return (al << 24) | (b << 16) | (g << 8) | r;
   }
   // alpha * alpha with the same rounding (tinted images)
   function mulA(x, y) { const t = x * y + 128; return (t + (t >> 8)) >> 8; }
@@ -185,8 +187,13 @@
       this.sent = 0; // triangles sent in the frame, like the native version (cls does not reset it): the GPU budget
       // per-triangle cache of lit/fogged texels: key = texel, valid while gen matches
       this.tcK = new Int32Array(256); this.tcV = new Int32Array(256); this.tcG = new Uint32Array(256); this.tcGen = 0;
-      this.texTbl = new Int32Array(TEX_TABLE);   // colors of an indexed texture, lit and fogged for the current triangle
+      this.texTbl = new Int32Array(TEX_TABLE);
+      this.vnCache = new WeakMap();   // mesh triangles (Float32Array) -> smooth vertex normals (see vnormals)
+      this.vn = new Float64Array(9);  // world normals of the 3 corners of the triangle being drawn smooth   // colors of an indexed texture, lit and fogged for the current triangle
       this.tex = null;
+      // WebGL renderer (glr.js): when attached, fb is a transparent 2D layer and bands marks its rows with something drawn
+      this.hw = null; this.dirty2d = false;
+      this.bands = new Uint8Array(Math.ceil(this.h / 16));
       this.setImages([]);
       this.reset();
     }
@@ -214,21 +221,55 @@
       this.mstack = [];
       this.ambientK = 0.35;
       this.lighting = true;
+      this.smooth = false;   // glSmooth: Gouraud (light per vertex)
       this.culling = true;
       this.setLight(-0.5, 1, -0.6);
       this.fogOn = false; this.fogNear = 10; this.fogFar = 40; this.fogR = 0; this.fogG = 0; this.fogB = 0;
       this.setFov(60);
       this.setCam(0, 2, -6, 0, 0, 0);
       this.meshes.length = 0;
+      if (this.hw) this.hw.dropMeshes();
       this.vramUsed = this.imageVram || 0;
       this.sprites.fill(null);
       this.tex = null;
       if (this.images) for (const im of this.images) { im.cw = im.w; im.ch = im.h; }
     }
 
+    // ======================= WebGL =======================
+    // Attaches the WebGL renderer (glr.js) to a context: 3D goes to the real GPU, 2D is still drawn here
+    attachGL(gl) {
+      const hw = new R64.GLR(this, gl);
+      this.hw = hw;
+      this.fb.fill(0); this.bands.fill(0); this.dirty2d = false;
+      return hw;
+    }
+    detachGL() { if (this.hw) { this.hw.destroy(); this.hw = null; } }
+    // with WebGL: the rows y0..y1 of the 2D layer have something drawn (they are uploaded when the 3D or the frame needs it)
+    mark(y0, y1) {
+      if (!this.hw) return;
+      if (y0 > y1) { const t = y0; y0 = y1; y1 = t; }
+      y0 = Math.max(0, Math.floor(y0)); y1 = Math.min(this.h - 1, Math.ceil(y1));
+      if (!(y0 <= y1)) return;
+      for (let b = y0 >> 4, e = y1 >> 4; b <= e; b++) this.bands[b] = 1;
+      this.dirty2d = true;
+    }
+    // before 3D with WebGL: the 2D drawn until now goes under it
+    flush2d() { if (this.dirty2d) this.hw.flush2d(); }
+    // the last image (RGBA bytes, top to bottom): the framebuffer, or what WebGL drew
+    image() { return this.hw ? this.hw.read() : this.pixels; }
+
     // ======================= 2D =======================
     // cls: only the RGB of the color (the screen is always opaque)
-    cls(c) { this.fb.fill(this.col(c) | 0xFF000000); this.zb.fill(0); this.tris = 0; }
+    cls(c) {
+      this.tris = 0;
+      if (this.hw) {
+        this.hw.cls(this.col(c) | 0xFF000000);
+        for (let b = 0; b < this.bands.length; b++) if (this.bands[b]) { this.fb.fill(0, b * 16 * this.w, Math.min(this.h, (b + 1) * 16) * this.w); this.bands[b] = 0; }
+        this.dirty2d = false;
+        return;
+      }
+      this.fb.fill(this.col(c) | 0xFF000000); this.zb.fill(0);
+    }
 
     // one pixel of color col (framebuffer format) at index i, with blending
     plot(i, col) {
@@ -239,13 +280,14 @@
 
     pset(x, y, c) {
       x = Math.floor(num(x, 0)); y = Math.floor(num(y, 0));
-      if (x >= 0 && y >= 0 && x < this.w && y < this.h) this.plot(y * this.w + x, this.col(c));
+      if (x >= 0 && y >= 0 && x < this.w && y < this.h) { this.mark(y, y); this.plot(y * this.w + x, this.col(c)); }
     }
 
     pget(x, y) {
       x = Math.floor(num(x, 0)); y = Math.floor(num(y, 0));
       if (x < 0 || y < 0 || x >= this.w || y >= this.h) return 0;
-      const v = this.fb[y * this.w + x];
+      if (this.hw) this.flush2d();
+      const v = this.hw ? this.hw.pget(x, y) : this.fb[y * this.w + x];
       const r = v & 255, g = (v >> 8) & 255, b = (v >> 16) & 255;
       return r * 16777216 + g * 65536 + b * 256 + 255;
     }
@@ -277,6 +319,7 @@
       if (!clip(-dx, x0) || !clip(dx, W - x0) || !clip(-dy, y0) || !clip(dy, H - y0)) return;
       let ax = Math.floor(x0 + dx * t0), ay = Math.floor(y0 + dy * t0);
       const bx = Math.floor(x0 + dx * t1), by = Math.floor(y0 + dy * t1);
+      this.mark(ay, by);
       const col = this.col(c), fb = this.fb, w = this.w;
       const a = col >>> 24, opaque = a === 255;
       if (!a) return;
@@ -298,6 +341,7 @@
       let x0 = Math.max(0, x), y0 = Math.max(0, y);
       const x1 = Math.min(this.w, x + w), y1 = Math.min(this.h, y + h);
       if (x0 >= x1 || y0 >= y1) return;
+      this.mark(y0, y1 - 1);
       const col = this.col(c);
       if ((col >>> 24) === 255) { for (let yy = y0; yy < y1; yy++) this.fb.fill(col, yy * this.w + x0, yy * this.w + x1); return; }
       for (let yy = y0; yy < y1; yy++) this.hspan(x0, x1 - 1, yy, col);
@@ -306,6 +350,7 @@
     rect(x, y, w, h, c) {
       x = Math.floor(num(x, 0)); y = Math.floor(num(y, 0)); w = Math.floor(num(w, 0)); h = Math.floor(num(h, 0));
       if (w <= 0 || h <= 0) return;
+      this.mark(y, y + h - 1);
       const col = this.col(c);
       this.hspan(x, x + w - 1, y, col);
       if (h > 1) this.hspan(x, x + w - 1, y + h - 1, col);
@@ -319,6 +364,7 @@
     circ(cx, cy, r, c, fill) {
       cx = Math.floor(num(cx, 0)); cy = Math.floor(num(cy, 0)); r = Math.floor(Math.abs(num(r, 0)));
       if (r > 4096) r = 4096;
+      this.mark(cy - r, cy + r);
       const col = this.col(c);
       if (!(col >>> 24)) return;
       const opaque = (col >>> 24) === 255;
@@ -355,6 +401,7 @@
     tri2d(x0, y0, x1, y1, x2, y2, c) {
       // Reuses the 3D rasterizer with no effective depth test (w = +inf)
       const col = this.col(c);
+      this.mark(Math.min(num(y0, 0), num(y1, 0), num(y2, 0)), Math.max(num(y0, 0), num(y1, 0), num(y2, 0)) + 1);
       if (col >>> 24) this.raster(num(x0, 0), num(y0, 0), Infinity, num(x1, 0), num(y1, 0), Infinity, num(x2, 0), num(y2, 0), Infinity, col, true);
     }
 
@@ -374,6 +421,7 @@
       const ca = col >>> 24, opaque = ca === 255;
       const line = fo ? (fo.ch + fo.gap) * sc : F.line * sc;
       let cx = x, maxw = 0;
+      if (this.hw) { let nl = 0; for (let i = s.indexOf('\n'); i >= 0; i = s.indexOf('\n', i + 1)) nl++; this.mark(y, y + (nl + 1) * line + (fo ? fo.ch * sc : 6 * sc)); }
       for (const chr of s) {
         const code = chr.codePointAt(0);
         if (code === 10) { maxw = Math.max(maxw, cx - x); cx = x; y += line; continue; }
@@ -469,6 +517,7 @@
         const v = typeof c === 'number' ? this.col(c) : 0;
         px[i] = v >>> 24 ? v : 0;   // fully transparent pixels are always 0
       }
+      if (this.hw && this.sprites[id]) this.hw.forget(this.sprites[id].px);
       this.sprites[id] = indexImage({ w, h, px, cw: w, ch: h });
     }
 
@@ -481,6 +530,7 @@
 
     // Cartridge images: {name, w, h, rgba} (bytes). VRAM: 4 bytes per pixel.
     setImages(list) {
+      if (this.hw) this.hw.forget(null);
       this.fontSel = null;
       this.images = [];
       this.imageByName = new Map();
@@ -542,6 +592,7 @@
       const W = this.w, H = this.h, fb = this.fb, px = im.px, iw = im.w, ih = im.h;
       const x0 = Math.max(0, dx), x1 = Math.min(W, dx + dw), y0 = Math.max(0, dy), y1 = Math.min(H, dy + dh);
       if (x0 >= x1 || y0 >= y1) return;
+      this.mark(y0, y1 - 1);
       const fl = !!flip && flip !== 0;
       // table of source columns (only once per call)
       const n = x1 - x0;
@@ -669,6 +720,12 @@
     tri3(ax, ay, az, bx, by, bz, cx, cy, cz, c, uv) {
       this.sent++;
       c = this.col(c, 63);
+      if (this.hw) {
+        this.flush2d();
+        this.tris++;
+        this.hw.tris(Float32Array.of(ax, ay, az, bx, by, bz, cx, cy, cz), this.tex ? uv : null, 1, c, null);
+        return;
+      }
       const m = this.m;
       this.triWorld(
         m[0] * ax + m[1] * ay + m[2] * az + m[3], m[4] * ax + m[5] * ay + m[6] * az + m[7], m[8] * ax + m[9] * ay + m[10] * az + m[11],
@@ -680,9 +737,16 @@
     // c: color in framebuffer format, or colors: one per triangle (Int32Array in framebuffer format)
     drawTris(t, c, colors, uv) {
       this.sent += t.length / 9;
+      if (this.hw) {
+        this.flush2d();
+        this.tris += t.length / 9;
+        this.hw.tris(t, this.tex ? uv : null, t.length / 9, c, colors);
+        return;
+      }
       const m = this.m;
       const m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3], m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7], m8 = m[8], m9 = m[9], m10 = m[10], m11 = m[11];
       const tuv = this.tex ? uv : null;
+      if (this.smooth && this.lighting) { this.drawSmooth(t, c, colors, tuv); return; }
       for (let i = 0, k = 0; i < t.length; i += 9, k++) {
         const ax = t[i], ay = t[i + 1], az = t[i + 2], bx = t[i + 3], by = t[i + 4], bz = t[i + 5], cx = t[i + 6], cy = t[i + 7], cz = t[i + 8];
         this.triWorld(
@@ -690,6 +754,79 @@
           m0 * bx + m1 * by + m2 * bz + m3, m4 * bx + m5 * by + m6 * bz + m7, m8 * bx + m9 * by + m10 * bz + m11,
           m0 * cx + m1 * cy + m2 * cz + m3, m4 * cx + m5 * cy + m6 * cz + m7, m8 * cx + m9 * cy + m10 * cz + m11,
           colors ? colors[k] : c, tuv, k * 6);
+      }
+    }
+
+    // Smooth vertex normals of a mesh (model space), computed once per mesh. For each corner: the normalized sum of the
+    // face normals of the triangles that share its exact position and whose normal is within 60° of its own
+    // (dot >= 0.5), so sharp edges stay hard. A corner within 1e-6 of its face normal takes the face normal itself, and
+    // flat[i] marks the triangles whose 3 corners all did: those are drawn exactly as with flat shading.
+    vnormals(t) {
+      let v = this.vnCache.get(t);
+      if (v) return v;
+      const n = t.length / 9, fn = new Float64Array(n * 3), out = new Float32Array(n * 9), flat = new Uint8Array(n);
+      const groups = new Map();
+      for (let i = 0; i < n; i++) {
+        const o = i * 9;
+        const ux = t[o + 3] - t[o], uy = t[o + 4] - t[o + 1], uz = t[o + 5] - t[o + 2];
+        const vx = t[o + 6] - t[o], vy = t[o + 7] - t[o + 1], vz = t[o + 8] - t[o + 2];
+        let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+        const l = Math.sqrt(nx * nx + ny * ny + nz * nz);
+        if (l > 0) { nx /= l; ny /= l; nz /= l; } else { nx = ny = nz = 0; }
+        fn[i * 3] = nx; fn[i * 3 + 1] = ny; fn[i * 3 + 2] = nz;
+        for (let k = 0; k < 3; k++) {
+          const key = t[o + k * 3] + ',' + t[o + k * 3 + 1] + ',' + t[o + k * 3 + 2];
+          const g = groups.get(key);
+          if (g) g.push(i); else groups.set(key, [i]);
+        }
+      }
+      for (let i = 0; i < n; i++) {
+        const o = i * 9, ax = fn[i * 3], ay = fn[i * 3 + 1], az = fn[i * 3 + 2];
+        let same = 0;
+        for (let k = 0; k < 3; k++) {
+          const g = groups.get(t[o + k * 3] + ',' + t[o + k * 3 + 1] + ',' + t[o + k * 3 + 2]);
+          let sx = 0, sy = 0, sz = 0;
+          for (const j of g) {
+            const bx = fn[j * 3], by = fn[j * 3 + 1], bz = fn[j * 3 + 2];
+            if (ax * bx + ay * by + az * bz >= 0.5) { sx += bx; sy += by; sz += bz; }
+          }
+          const l = Math.sqrt(sx * sx + sy * sy + sz * sz);
+          if (l > 0) { sx /= l; sy /= l; sz /= l; } else { sx = ax; sy = ay; sz = az; }
+          if (sx * ax + sy * ay + sz * az > 0.999999 || l === 0) { sx = ax; sy = ay; sz = az; same++; }
+          out[o + k * 3] = sx; out[o + k * 3 + 1] = sy; out[o + k * 3 + 2] = sz;
+        }
+        flat[i] = same === 3 ? 1 : 0;
+      }
+      v = { n: out, flat };
+      this.vnCache.set(t, v);
+      return v;
+    }
+
+    // drawTris with glSmooth and the light on: the corner normals go to the world with the cofactor matrix of the model
+    drawSmooth(t, c, colors, tuv) {
+      const m = this.m, vn = this.vnormals(t), N = vn.n, flat = vn.flat, W = this.vn;
+      const m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3], m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7], m8 = m[8], m9 = m[9], m10 = m[10], m11 = m[11];
+      const C0 = m5 * m10 - m6 * m9, C1 = m6 * m8 - m4 * m10, C2 = m4 * m9 - m5 * m8;
+      const C3 = m9 * m2 - m10 * m1, C4 = m10 * m0 - m8 * m2, C5 = m8 * m1 - m9 * m0;
+      const C6 = m1 * m6 - m2 * m5, C7 = m2 * m4 - m0 * m6, C8 = m0 * m5 - m1 * m4;
+      for (let i = 0, k = 0; i < t.length; i += 9, k++) {
+        const ax = t[i], ay = t[i + 1], az = t[i + 2], bx = t[i + 3], by = t[i + 4], bz = t[i + 5], cx = t[i + 6], cy = t[i + 7], cz = t[i + 8];
+        let sn = null;
+        if (!flat[k]) {
+          for (let q = 0; q < 3; q++) {
+            const x = N[i + q * 3], y = N[i + q * 3 + 1], z = N[i + q * 3 + 2];
+            let nx = C0 * x + C1 * y + C2 * z, ny = C3 * x + C4 * y + C5 * z, nz = C6 * x + C7 * y + C8 * z;
+            const l = Math.sqrt(nx * nx + ny * ny + nz * nz);
+            if (l > 0) { nx /= l; ny /= l; nz /= l; }
+            W[q * 3] = nx; W[q * 3 + 1] = ny; W[q * 3 + 2] = nz;
+          }
+          sn = W;
+        }
+        this.triWorld(
+          m0 * ax + m1 * ay + m2 * az + m3, m4 * ax + m5 * ay + m6 * az + m7, m8 * ax + m9 * ay + m10 * az + m11,
+          m0 * bx + m1 * by + m2 * bz + m3, m4 * bx + m5 * by + m6 * bz + m7, m8 * bx + m9 * by + m10 * bz + m11,
+          m0 * cx + m1 * cy + m2 * cz + m3, m4 * cx + m5 * cy + m6 * cz + m7, m8 * cx + m9 * cy + m10 * cz + m11,
+          colors ? colors[k] : c, tuv, k * 6, sn);
       }
     }
 
@@ -749,13 +886,15 @@
 
     // Triangle in world coordinates: lighting, camera, clipping and raster.
     // uv (optional): array with u,v in 0..1 of the three vertices starting at uo.
-    triWorld(ax, ay, az, bx, by, bz, cx, cy, cz, c, uv, uo) {
+    // sn (glSmooth): world normals of the 3 corners (9 numbers), or nothing for flat shading.
+    triWorld(ax, ay, az, bx, by, bz, cx, cy, cz, c, uv, uo, sn) {
       const ux = bx - ax, uy = by - ay, uz = bz - az;
       const vx = cx - ax, vy = cy - ay, vz = cz - az;
       let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
       const ex = this.ex, ey = this.ey, ez = this.ez;
       const facing = nx * (ex - ax) + ny * (ey - ay) + nz * (ez - az);
-      if (facing <= 0) {
+      const back = facing <= 0;
+      if (back) {
         if (this.culling) return;
         nx = -nx; ny = -ny; nz = -nz;
       }
@@ -770,6 +909,7 @@
       if (vaz < NEAR && vbz < NEAR && vcz < NEAR) return;
       if (this.fogOn && vaz > this.fogFar && vbz > this.fogFar && vcz > this.fogFar) return;
 
+      if (sn && this.lighting) { this.triSmooth(ax, ay, az, bx, by, bz, cx, cy, cz, c, uv, uo, sn, back, vax, vay, vaz, vbx, vby, vbz, vcx, vcy, vcz); return; }
       // light and fog of the triangle
       let k = 1, ft = 0;
       if (this.lighting) {
@@ -843,6 +983,174 @@
         const A = P[0], B = P[i], C = P[i + 1];
         if (tex) this.rasterTex(A[0], A[1], A[2], A[3], A[4], B[0], B[1], B[2], B[3], B[4], C[0], C[1], C[2], C[3], C[4], tex);
         else this.raster(A[0], A[1], A[2], B[0], B[1], B[2], C[0], C[1], C[2], col, false);
+      }
+    }
+
+    // Gouraud triangle (glSmooth): light per corner, k = ambient + (1 - ambient) * max(0, n·L), with the corner normals
+    // negated when the face is seen from behind; fog per face, as in flat shading. Untextured: k is interpolated in screen
+    // space; textured: with the same perspective correction as u, v.
+    triSmooth(ax, ay, az, bx, by, bz, cx, cy, cz, c, uv, uo, sn, back, vax, vay, vaz, vbx, vby, vbz, vcx, vcy, vcz) {
+      const amb = this.ambientK, lx = this.lx, ly = this.ly, lz = this.lz, sg = back ? -1 : 1;
+      let d = sg * (sn[0] * lx + sn[1] * ly + sn[2] * lz);
+      const ka = amb + (1 - amb) * (d > 0 ? d : 0);
+      d = sg * (sn[3] * lx + sn[4] * ly + sn[5] * lz);
+      const kb = amb + (1 - amb) * (d > 0 ? d : 0);
+      d = sg * (sn[6] * lx + sn[7] * ly + sn[8] * lz);
+      const kc = amb + (1 - amb) * (d > 0 ? d : 0);
+      let ft = 0;
+      if (this.fogOn) {
+        ft = ((vaz + vbz + vcz) / 3 - this.fogNear) / (this.fogFar - this.fogNear);
+        ft = ft < 0 ? 0 : ft > 1 ? 1 : ft;
+      }
+      const tex = uv ? this.tex : null;
+      this.tris++;
+      if (!tex && !(c >>> 24)) return;   // fully transparent: nothing is drawn
+      let ua = 0, va = 0, ub = 0, vb = 0, uc = 0, vc = 0;
+      if (tex) {
+        const su = tex.rw * tex.ru, sv = tex.rh * tex.rv;
+        ua = uv[uo] * su; va = uv[uo + 1] * sv; ub = uv[uo + 2] * su; vb = uv[uo + 3] * sv; uc = uv[uo + 4] * su; vc = uv[uo + 5] * sv;
+      }
+      const f = this.focal, hw = this.w / 2, hh = this.h / 2;
+      if (vaz >= NEAR && vbz >= NEAR && vcz >= NEAR) {
+        const wa = 1 / vaz, wb = 1 / vbz, wc = 1 / vcz;
+        if (tex) this.rasterTexSmooth(
+          hw + vax * f * wa, hh - vay * f * wa, wa, ua * wa, va * wa, ka * wa,
+          hw + vbx * f * wb, hh - vby * f * wb, wb, ub * wb, vb * wb, kb * wb,
+          hw + vcx * f * wc, hh - vcy * f * wc, wc, uc * wc, vc * wc, kc * wc, tex, ft);
+        else this.rasterSmooth(hw + vax * f * wa, hh - vay * f * wa, wa, ka, hw + vbx * f * wb, hh - vby * f * wb, wb, kb,
+          hw + vcx * f * wc, hh - vcy * f * wc, wc, kc, c, ft);
+        return;
+      }
+      // near-plane clipping, also interpolating u, v and k (in view space, like u, v)
+      const inV = [[vax, vay, vaz, ua, va, ka], [vbx, vby, vbz, ub, vb, kb], [vcx, vcy, vcz, uc, vc, kc]];
+      const out = [];
+      for (let i = 0; i < 3; i++) {
+        const A = inV[i], B = inV[(i + 1) % 3];
+        const ain = A[2] >= NEAR, bin = B[2] >= NEAR;
+        if (ain) out.push(A);
+        if (ain !== bin) {
+          const t = (NEAR - A[2]) / (B[2] - A[2]);
+          out.push([A[0] + (B[0] - A[0]) * t, A[1] + (B[1] - A[1]) * t, NEAR, A[3] + (B[3] - A[3]) * t, A[4] + (B[4] - A[4]) * t, A[5] + (B[5] - A[5]) * t]);
+        }
+      }
+      const P = out.map(v => { const w = 1 / v[2]; return [hw + v[0] * f * w, hh - v[1] * f * w, w, v[3] * w, v[4] * w, v[5]]; });
+      for (let i = 1; i + 1 < P.length; i++) {
+        const A = P[0], B = P[i], C = P[i + 1];
+        if (tex) this.rasterTexSmooth(A[0], A[1], A[2], A[3], A[4], A[5] * A[2], B[0], B[1], B[2], B[3], B[4], B[5] * B[2], C[0], C[1], C[2], C[3], C[4], C[5] * C[2], tex, ft);
+        else this.rasterSmooth(A[0], A[1], A[2], A[5], B[0], B[1], B[2], B[5], C[0], C[1], C[2], C[5], c, ft);
+      }
+    }
+
+    // Untextured Gouraud: like raster, with k (the light) interpolated in screen space exactly like w.
+    // Each pixel: r = (c & 255) * k; r += (fog - r) * ft; then truncated (as the flat color of a triangle).
+    rasterSmooth(x0, y0, w0, k0, x1, y1, w1, k1, x2, y2, w2, k2, c, ft) {
+      let t;
+      if (y1 < y0) { t = x0; x0 = x1; x1 = t; t = y0; y0 = y1; y1 = t; t = w0; w0 = w1; w1 = t; t = k0; k0 = k1; k1 = t; }
+      if (y2 < y0) { t = x0; x0 = x2; x2 = t; t = y0; y0 = y2; y2 = t; t = w0; w0 = w2; w2 = t; t = k0; k0 = k2; k2 = t; }
+      if (y2 < y1) { t = x1; x1 = x2; x2 = t; t = y1; y1 = y2; y2 = t; t = w1; w1 = w2; w2 = t; t = k1; k1 = k2; k2 = t; }
+      const W = this.w, H = this.h;
+      if (y2 < 0 || y0 >= H) return;
+      if (Math.max(x0, x1, x2) < 0 || Math.min(x0, x1, x2) >= W) return;
+      const dy02 = y2 - y0;
+      if (!(dy02 > 0)) return;
+      const fb = this.fb, zb = this.zb, a = c >>> 24, opaque = a === 255, A = c & 0xFF000000;
+      const cr = c & 255, cg = (c >>> 8) & 255, cb = (c >>> 16) & 255, fr = this.fogR, fg = this.fogG, fbl = this.fogB;
+      const ys = Math.max(0, Math.ceil(y0 - 0.5)), ye = Math.min(H, Math.ceil(y2 - 0.5));
+      const dy01 = y1 - y0, dy12 = y2 - y1;
+      for (let y = ys; y < ye; y++) {
+        const yc = y + 0.5;
+        const ta = (yc - y0) / dy02;
+        let xa = x0 + (x2 - x0) * ta, wa = w0 + (w2 - w0) * ta, ka = k0 + (k2 - k0) * ta;
+        let xb, wb, kb;
+        if (yc < y1) { const s = dy01 > 0 ? (yc - y0) / dy01 : 0; xb = x0 + (x1 - x0) * s; wb = w0 + (w1 - w0) * s; kb = k0 + (k1 - k0) * s; }
+        else { const s = dy12 > 0 ? (yc - y1) / dy12 : 1; xb = x1 + (x2 - x1) * s; wb = w1 + (w2 - w1) * s; kb = k1 + (k2 - k1) * s; }
+        if (xa > xb) { t = xa; xa = xb; xb = t; t = wa; wa = wb; wb = t; t = ka; ka = kb; kb = t; }
+        let xs = Math.ceil(xa - 0.5), xe = Math.ceil(xb - 0.5);
+        if (xs < 0) xs = 0;
+        if (xe > W) xe = W;
+        if (xs >= xe) continue;
+        let i = y * W + xs;
+        const iend = y * W + xe;
+        const span = xb - xa;
+        const dw = span > 0 ? (wb - wa) / span : 0, dk = span > 0 ? (kb - ka) / span : 0;
+        const off = xs + 0.5 - xa;
+        let w = wa + off * dw, k = ka + off * dk;
+        for (; i < iend; i++, w += dw, k += dk) {
+          if (w > zb[i]) {
+            zb[i] = w;
+            let r = cr * k, g = cg * k, b = cb * k;
+            r += (fr - r) * ft; g += (fg - g) * ft; b += (fbl - b) * ft;
+            const col = A | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+            fb[i] = opaque ? col : blend(fb[i], col, a);
+          }
+        }
+      }
+    }
+
+    // Textured Gouraud: like rasterTex, with p = k*w interpolated like s, t; k = p / w at the ends of each 16-pixel
+    // stretch and linear in between (like u, v). Each texel: r = (c & 255) * k; r += (fog - r) * ft; truncated.
+    rasterTexSmooth(x0, y0, w0, s0, t0, p0, x1, y1, w1, s1, t1, p1, x2, y2, w2, s2, t2, p2, tex, FT) {
+      let q;
+      if (y1 < y0) { q = x0; x0 = x1; x1 = q; q = y0; y0 = y1; y1 = q; q = w0; w0 = w1; w1 = q; q = s0; s0 = s1; s1 = q; q = t0; t0 = t1; t1 = q; q = p0; p0 = p1; p1 = q; }
+      if (y2 < y0) { q = x0; x0 = x2; x2 = q; q = y0; y0 = y2; y2 = q; q = w0; w0 = w2; w2 = q; q = s0; s0 = s2; s2 = q; q = t0; t0 = t2; t2 = q; q = p0; p0 = p2; p2 = q; }
+      if (y2 < y1) { q = x1; x1 = x2; x2 = q; q = y1; y1 = y2; y2 = q; q = w1; w1 = w2; w2 = q; q = s1; s1 = s2; s2 = q; q = t1; t1 = t2; t2 = q; q = p1; p1 = p2; p2 = q; }
+      const W = this.w, H = this.h;
+      if (y2 < 0 || y0 >= H) return;
+      if (Math.max(x0, x1, x2) < 0 || Math.min(x0, x1, x2) >= W) return;
+      const dy02 = y2 - y0;
+      if (!(dy02 > 0)) return;
+      const fb = this.fb, zb = this.zb;
+      const px = tex.px, iw = tex.iw, rx = tex.rx, ry = tex.ry, rw = tex.rw, rh = tex.rh, pow2 = tex.pow2;
+      const fr = this.fogR, fg = this.fogG, fbl = this.fogB;
+      const mw = rw - 1, mh = rh - 1;
+      const ys = Math.max(0, Math.ceil(y0 - 0.5)), ye = Math.min(H, Math.ceil(y2 - 0.5));
+      const dy01 = y1 - y0, dy12 = y2 - y1;
+      for (let y = ys; y < ye; y++) {
+        const yc = y + 0.5;
+        const ta = (yc - y0) / dy02;
+        let xa = x0 + (x2 - x0) * ta, wa = w0 + (w2 - w0) * ta, sa = s0 + (s2 - s0) * ta, qa = t0 + (t2 - t0) * ta, pa = p0 + (p2 - p0) * ta;
+        let xb, wb, sb, qb, pb;
+        if (yc < y1) {
+          const k = dy01 > 0 ? (yc - y0) / dy01 : 0;
+          xb = x0 + (x1 - x0) * k; wb = w0 + (w1 - w0) * k; sb = s0 + (s1 - s0) * k; qb = t0 + (t1 - t0) * k; pb = p0 + (p1 - p0) * k;
+        } else {
+          const k = dy12 > 0 ? (yc - y1) / dy12 : 1;
+          xb = x1 + (x2 - x1) * k; wb = w1 + (w2 - w1) * k; sb = s1 + (s2 - s1) * k; qb = t1 + (t2 - t1) * k; pb = p1 + (p2 - p1) * k;
+        }
+        if (xa > xb) { q = xa; xa = xb; xb = q; q = wa; wa = wb; wb = q; q = sa; sa = sb; sb = q; q = qa; qa = qb; qb = q; q = pa; pa = pb; pb = q; }
+        let xs = Math.ceil(xa - 0.5), xe = Math.ceil(xb - 0.5);
+        if (xs < 0) xs = 0;
+        if (xe > W) xe = W;
+        if (xs >= xe) continue;
+        const span = xb - xa;
+        const inv = span > 0 ? 1 / span : 0;
+        const dw = (wb - wa) * inv, ds = (sb - sa) * inv, dq = (qb - qa) * inv, dp = (pb - pa) * inv;
+        const off = xs + 0.5 - xa;
+        let w = wa + off * dw, ss = sa + off * ds, tt = qa + off * dq, pp = pa + off * dp;
+        let i = y * W + xs;
+        let u0 = ss / w, v0 = tt / w, k0 = pp / w;
+        for (let x = xs; x < xe;) {
+          const n = Math.min(16, xe - x);
+          const w1n = w + dw * n, s1n = ss + ds * n, t1n = tt + dq * n, p1n = pp + dp * n;
+          const u1 = s1n / w1n, v1 = t1n / w1n, k1 = p1n / w1n;
+          const du = (u1 - u0) / n, dv = (v1 - v0) / n, dk = (k1 - k0) / n;
+          let u = u0, v = v0, k = k0, ww = w;
+          for (let e = i + n; i < e; i++, u += du, v += dv, k += dk, ww += dw) {
+            if (ww > zb[i]) {
+              let tu = Math.floor(u), tv = Math.floor(v);
+              if (pow2) { tu &= mw; tv &= mh; } else { tu %= rw; if (tu < 0) tu += rw; tv %= rh; if (tv < 0) tv += rh; }
+              const c = px[(ry + tv) * iw + rx + tu];
+              const a = c >>> 24;
+              if (!a) continue;
+              let r = (c & 255) * k, g = ((c >>> 8) & 255) * k, b = ((c >>> 16) & 255) * k;
+              r += (fr - r) * FT; g += (fg - g) * FT; b += (fbl - b) * FT;
+              const lit = (c & 0xFF000000) | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+              zb[i] = ww;
+              fb[i] = a === 255 ? lit : blend(fb[i], lit, a);
+            }
+          }
+          x += n; w = w1n; ss = s1n; tt = t1n; pp = p1n; u0 = u1; v0 = v1; k0 = k1;
+        }
       }
     }
 
@@ -1009,6 +1317,11 @@
       const col = this.col(c), W = this.w, H = this.h, fb = this.fb, zb = this.zb;
       const al = col >>> 24, opaque = al === 255;
       if (!al) return;
+      if (this.hw) {
+        this.flush2d();
+        this.hw.line3([num(x0, 0), num(y0, 0), num(z0, 0)], [num(x1, 0), num(y1, 0), num(z1, 0)], col);
+        return;
+      }
       let last = -1;
       for (let i = 0; i < steps; i++) {
         const t = steps > 1 ? i / (steps - 1) : 0;
@@ -1049,6 +1362,7 @@
       const w = 1 / v[2], W = this.w, H = this.h, fb = this.fb, zb = this.zb;
       let fogT = 0;
       if (this.fogOn) fogT = Math.max(0, Math.min(1, (v[2] - this.fogNear) / (this.fogFar - this.fogNear)));
+      if (this.hw) { this.flush2d(); this.hw.billboard(s, rx, ry, rw, rh, x0, y0, x1, y1, v[2], fogT); return; }
       // fog per texel: out = (int)(c + (fog - c)*fogT); a table for images with few colors, otherwise cached by texel value
       const fr = this.fogR, fg = this.fogG, fbl = this.fogB;
       const tidx = fogT > 0 ? s.idx : null, tbl = this.texTbl;

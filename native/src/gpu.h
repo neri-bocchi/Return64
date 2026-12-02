@@ -12,7 +12,7 @@ enum { PRIM_CUBE, PRIM_PLANE, PRIM_PYRAMID, PRIM_SPHERE, PRIM_CYL, PRIM_COUNT };
  * pixel is an opaque palette color or transparent (.glb atlases, images drawn with the 64 base colors...), else NULL: textured
  * triangles and billboards of those images take the fast path (light and fog of 64 colors per triangle) */
 typedef struct { int w, h, cw, ch; const uint32_t *px; const uint8_t *idx; } GpuImage;
-typedef struct { float *t, *uv; int n; } Mesh;     /* n triangles: t 9 floats and uv 6 floats per triangle */
+typedef struct { float *t, *uv, *sn; int n; } Mesh;   /* n triangles: t 9 floats, uv 6 and smooth normals sn 9 per triangle */
 
 struct Gpu;
 /* Colors: every color the GPU receives is a pixel (R | G << 8 | B << 16 | A << 24, see r64n.h); the console
@@ -24,7 +24,8 @@ struct Gpu;
 typedef struct GpuHw {
   void (*cls)(struct Gpu *g, uint32_t c);
   void (*flush2d)(struct Gpu *g);                 /* composites the 2D layer over the image and clears it */
-  void (*tris)(struct Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors);
+  /* sn: smooth normals of the corners (9 per triangle, model space) when glSmooth is on, else NULL */
+  void (*tris)(struct Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors, const float *sn);
   void (*line3)(struct Gpu *g, const float *a, const float *b, uint32_t c);     /* in model coordinates */
   /* rectangle in pixels already computed by the console, at depth vz, with fog ft */
   void (*billboard)(struct Gpu *g, const GpuImage *im, int rx, int ry, int rw, int rh, int x0, int y0, int x1, int y1, float vz, float ft);
@@ -38,7 +39,7 @@ typedef struct Gpu {
   float *zb;
   uint32_t pal32[64];             /* the 64-color palette as pixels */
   float m[12], mstack[32][12]; int msp;
-  float ambient; int lighting, culling;
+  float ambient; int lighting, culling, smooth;   /* smooth: glSmooth (Gouraud: light per vertex) */
   float lx, ly, lz;
   int fog_on; float fog_near, fog_far; int fog_r, fog_g, fog_b;
   float focal;
@@ -109,8 +110,13 @@ void gpu_size(Gpu *g, float sx, float sy, float sz);
 void gpu_prim(Gpu *g, int kind, uint32_t c);
 void gpu_tri3(Gpu *g, const float *v, uint32_t c, const float *uv);
 void gpu_line3(Gpu *g, float x0, float y0, float z0, float x1, float y1, float z1, uint32_t c);
-/* mesh: t with 9 floats per triangle, optional uv (6 per triangle), colors per triangle or a single one */
-void gpu_draw(Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors);
+/* mesh: t with 9 floats per triangle, optional uv (6 per triangle), colors per triangle or a single one.
+ * sn: where the mesh keeps its smooth normals (computed the first time it is drawn with glSmooth, owned by the
+ * mesh); NULL for a loose triangle (its smooth normals are its face normal) */
+void gpu_draw(Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors, float **sn);
+/* smooth normals of the corners of a mesh (9 floats per triangle, malloc): the face normals of the triangles that
+ * share each corner's position, if they differ by less than 60 degrees from its own (sharper edges stay hard) */
+float *gpu_smooth_normals(const float *t, int n);
 /* direct drawing of an image region (sprites) and billboards */
 void gpu_draw_region(Gpu *g, const GpuImage *im, int sx, int sy, int sw, int sh, float x, float y, float dw, float dh, int flip);
 void gpu_billboard(Gpu *g, const GpuImage *im, int rx, int ry, int rw, int rh, float x, float y, float z, float size);
