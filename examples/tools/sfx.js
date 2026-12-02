@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // Return64 - generates the .wav sounds of examples/11_sound (synthesized here, so they can be rebuilt).
-//   node tools/sfx.js
+//   node examples/tools/sfx.js
 // They are mono, 22050 Hz: 16-bit for the music loop, 8-bit for the short effects (half the size).
 const fs = require('fs');
 const path = require('path');
 
 const RATE = 22050;
-const OUT = path.join(__dirname, '..', 'examples', '11_sound');
+const OUT = path.join(__dirname, '..', '11_sound');
 
 function wav(file, samples, bits) {
   const n = samples.length, bps = bits / 8, b = Buffer.alloc(44 + n * bps);

@@ -2,7 +2,7 @@
 -- author: Return64
 -- Recorded sounds: the .wav files of the 11_sound folder travel inside the cartridge.
 -- LEFT/RIGHT pick a pad, UP/DOWN change the speed, A plays, B plays at a random pitch,
--- START turns the music loop on and off. (The .wav files are made by tools/sfx.js.)
+-- START turns the music loop on and off. (The .wav files are made by examples/tools/sfx.js.)
 
 local PADS = {
   {name = "jump",  label = "JUMP",  color = 0x55AAFFFF},

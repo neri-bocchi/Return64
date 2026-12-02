@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Return64 - generates the art (PNG) of the examples. All the art is original and drawn by code.
-// Usage: node tools/art.js
+// Usage: node examples/tools/art.js
 const fs = require('fs');
 const path = require('path');
-const { encodePNG } = require('../cli/png.js');
+const { encodePNG } = require('../../cli/png.js');
 
-const EX = path.join(__dirname, '..', 'examples');
+const EX = path.join(__dirname, '..');
 
 // palette colors (4 levels per channel: 0, 85, 170, 255)
 const C = {
@@ -311,7 +311,7 @@ function knight() {
 
 // ---------- Bounce: a bold letter font with a gradient and a shadow (sheet of 16 x 6 letters of 8x12) ----------
 function bounceFont() {
-  require('../src/font.js');
+  require('../../src/font.js');
   const T = globalThis.R64.FONT.table;
   const L = new Canvas(16 * 8, 6 * 12);
   const gradient = [C.yellow, C.yellow, C.yellowf, C.yellowf, C.orange, C.orange, [255, 85, 0], [255, 85, 0], C.red, C.red];

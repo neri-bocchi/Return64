@@ -143,7 +143,7 @@ case "$($R test tests/slow.lua --frames 5 2>&1)" in *"OK"*"slow frames"*) pass ;
 if $R build ../examples/05_dungeon.lua -o "$T/m.r64" --source >/dev/null && $R test "$T/m.r64" --frames 30 2>&1 | grep -q "^OK"; then pass; else fail "native cartridge"; fi
 cp "$T/m.r64" "$T/broken.r64"; printf 'X' | dd of="$T/broken.r64" bs=1 seek=60 conv=notrunc 2>/dev/null
 if $R test "$T/broken.r64" 2>&1 | grep -q "checksum"; then pass; else fail "detect a corrupt ROM"; fi
-for rom in ../roms/*.r64; do
+for rom in ../examples/roms/*.r64; do
   [ -e "$rom" ] || continue
   if $R test "$rom" --frames 30 --press A 2>&1 | grep -q "^OK"; then pass; else fail "web ROM $rom"; fi
 done

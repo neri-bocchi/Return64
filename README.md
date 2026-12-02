@@ -114,27 +114,9 @@ The instruction set, the encoding, every cost and every BIOS service are in [`na
 
 ## Examples
 
-| | Game | What it shows |
-|---|---|---|
-| 01 | Hello 3D | 3D primitives with 2D text on top |
-| 02 | Star Tunnel | A complete small game: dodge the blocks, with a saved record |
-| 03 | Gem Forest | First-person walking, billboards (`glSpr`) and a minimap |
-| 04 | Platforms | PNG sprite sheets |
-| 05 | Dungeon 64 | Textured 3D dungeon with animated `.glb` models |
-| 06 | Bounce | Paddle tennis for 1 or 2 players, custom PNG font |
-| 07 | Sun Road | Racing on a road generated as you go, with themes |
-| 08 | Wrecker | 2D rigid-body physics (`lib/physics.lua`): a crane with a wrecking ball |
-| 09 | Fortress 64 | Quake-style world: BSP, baked colored light, collisions (`lib/bsp.lua`) |
-| 10 | Rolo Rush | Fast 3D platformer with momentum physics: loops, banked turns, jumps |
-| 11 | Sound Board | Recorded `.wav` sounds: effects at any speed and a music loop |
-
-**Rolo Rush** keeps its whole level as code: a list of pieces (straights, banked turns, hills, loops, ramps and
-gaps) becomes a track sampled every meter, each sample with its own frame (forward, up and right). On the track,
-the player is "meters along it" and "meters to the side": gravity along the track speeds him up or slows him
-down, and the normal force (speed² × curvature, minus gravity along the up vector) decides whether he stays
-on it. At the top of a loop that force is only positive with enough speed, so a slow armadillo falls off; the
-crest of a fast hill or the lip of a ramp throws him into the air, where he is a free 3D point until he lands.
-Everything (track, models, clouds and islands) is built with `glMkMesh` at startup, so the cartridge weighs 41 KB.
+[`examples/`](examples/) has 11 games, from a spinning cube to a Quake-style fortress, a racing game and a 3D
+platformer, each one showing a part of the console. Their descriptions, controls and how to build them are in
+[`examples/README.md`](examples/README.md).
 
 ## Quick start
 
@@ -147,8 +129,7 @@ node cli/r64.js build examples/02_tunnel.lua            # -> examples/02_tunnel.
 node cli/r64.js run   examples/02_tunnel.r64 --frames 300 --press A --png capture.png
 node cli/r64.js export examples/02_tunnel.lua -o tunnel.html  # a standalone, playable HTML file
 node cli/r64.js js examples/01_hello.lua                # show the generated JavaScript
-npm run build             # compiles examples/ -> roms/ and web/examples.js
-node tools/art.js         # regenerates the PNG art of the examples (drawn by code)
+npm run build             # compiles examples/ -> examples/roms/ and web/examples.js
 npm test                  # tests for the language, the ROMs, the GPU and the examples
 
 # native console (needs SDL2: brew install sdl2 / apt install libsdl2-dev)
@@ -191,7 +172,7 @@ sfxstop(m)                               -- stops that one; sfxstop() stops all 
 - **Size:** it adds up fast. One second of 44,100 Hz 16-bit is 86 KB; at 22,050 Hz 8-bit it is 22 KB. For effects 22,050 Hz is plenty; all the sounds of a cartridge add up to 8 MB at most.
 - **Voices:** a recorded sound takes one of the same 8 voices as `beep` and `note`, until it ends or `sfxstop`.
 - **Cost:** `sound` and `sfx` cost 10 cycles and `sfxstop` 5. Mixing is done by the sound chip, not the CPU.
-- `tools/sfx.js` makes the sounds of example 11 by synthesis, as an example of creating them from code.
+- `examples/tools/sfx.js` makes the sounds of example 11 by synthesis, as an example of creating them from code.
 
 ### 3D textures
 
@@ -393,8 +374,9 @@ The full reference of the console functions, the constants and the colors is in
 | `native/src/main.c` | Command line and SDL2 (window, keyboard, joysticks, audio) |
 | `native/bench/` | Cartridges that push the console to its limit (`r64n bench`) |
 
-**Shared:** `lib/` (Lua libraries for games), `tools/` (`art.js`, `map.js`, `glb2r64.js`, `sfx.js`), `examples/`, `roms/`
-(the built examples), `test/` (web tests) and `native/tests/` (native tests).
+**Shared:** `lib/` (Lua libraries for games), `tools/` (`map.js`, `glb2r64.js`), `test/` (web tests) and
+`native/tests/` (native tests). The games are apart, in [`examples/`](examples/) (with their cartridges in
+`examples/roms/` and the scripts that make their art and sounds in `examples/tools/`).
 
 In the web console, generated code cannot touch the browser. Local names are renamed (`x` → `x$12`),
 globals live in the `_G` table, and the ROM stores the **Lua program, never JavaScript**. That is why loading

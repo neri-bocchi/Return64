@@ -57,7 +57,7 @@ make test            # automated tests
 ./r64n build game.lua --source                # v5 cartridge with the code (it can be opened and edited in the web IDE)
                                               # ("-- colors: palette" in the source: v4 and v3)
 ./r64n dump ../examples/02_tunnel.r64         # disassembles the R64 ASM
-./r64n run ../roms/02_tunnel.r64              # cartridges made by the web version
+./r64n run ../examples/roms/02_tunnel.r64             # cartridges made by the web version
 ./r64n test ../examples/03_forest.lua --frames 300 --press UP --png shot.png
 ./r64n test ../examples/06_bounce.lua --press B --press2 UP --keys i --type "Hello"   # player 2, keys and text
 ./r64n run game.lua --hz 3000000              # try how it runs with a CPU 4 times slower
