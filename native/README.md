@@ -151,6 +151,8 @@ Measured over 600 frames holding A (average, and the worst frame in parentheses)
 | Bounce | 0.7 % |
 | Sun Road | 6.1 % (27 %: the frames that build the upcoming road) |
 | Wrecker | 7.3 % (11 %). Knocking down the level 4 tower: 29 % (73 % in the worst frame of the collapse) |
+| Fortress 64 | 14 % (21 %) |
+| Rolo Rush | 7 % (25 %) |
 
 On a Mac, emulating and drawing a frame of the dungeon takes about 0.3 ms with OpenGL. On an Orange Pi Zero 3 (Cortex-A53) I would expect about 10 ms, which fits in the 16 ms of a frame at 60 fps. It is an estimate: it has to be measured on the board.
 

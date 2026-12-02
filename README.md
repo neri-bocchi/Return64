@@ -1,11 +1,17 @@
 # Return64
 
 Return64 is a fantasy virtual console with simple 3D. Games are written in **Lua 5.3** and packaged
-into **`.r64` ROMs** that run in a lightweight web emulator.
-It is designed to run on low-end devices, such as an Android phone with 2 GB of RAM.
+into **`.r64` cartridges**. The same cartridge runs in two consoles:
+
+- **Web** (`src/`, JavaScript): a player and an IDE in the browser, light enough for an Android phone with 2 GB of RAM.
+- **Native** (`native/`, C + SDL2): a real program with official Lua 5.3 embedded, made to be the console
+  itself on an Orange Pi Zero 3 that boots straight into it. It also runs on macOS and Linux, and in the
+  browser as WebAssembly.
 
 ```
- game.lua ──► r64 build ──► game.r64 (program + checksum) ──► emulator (Lua→JS + GPU + audio + input)
+                ┌─► web console    (Lua → JavaScript, software GPU)        browser, phone
+ game.lua ──► game.r64
+                └─► native console (Lua → R64 ASM on the R64 CPU, OpenGL)  Orange Pi, PC, WebAssembly
 ```
 
 ## Virtual hardware
@@ -14,9 +20,12 @@ It is designed to run on low-end devices, such as an Android phone with 2 GB of 
 |---|---|
 | Screen | 640×480 (4:3) by default and at most; each game can ask for a smaller one with `-- res: 320x240` |
 | Colors | 32-bit `0xRRGGBBAA` (8 bits per channel) with alpha 0-255 and blending, like Vircon32. Cartridges from before keep their 64-color palette |
-| GPU | Software rasterizer: z-buffer, flat shading, perspective-correct textures, fog, near-plane clipping, billboards |
+| Rendering | Z-buffer, flat shading, perspective-correct textures, fog, near-plane clipping, billboards and alpha blending |
 | 3D primitives | `glCube`, `glPlane`, `glPyramid`, `glSphere`, `glCyl`, `glTri`, `glLine`, `glSpr`, custom meshes (`glMkMesh`) and `.glb` models (`glModel`) |
-| CPU | Lua 5.3 compiled to JavaScript when the ROM is loaded. The compiler estimates the R64 CPU cycles of each block, so `cpuuse()`, the F3 bars and the warnings give almost the same as the native version. An infinite loop does not hang the device |
+| CPU | **R64 CPU** at 12 MHz: **200,000 cycles per frame** at 60 fps. Every Lua instruction and every console function costs cycles (see [The R64 CPU](#the-r64-cpu)) |
+| RAM | 16 MB for the game's Lua data (enforced by the native console) |
+| VRAM | 64 MB for images and meshes: 4 bytes per pixel, 40 bytes per triangle (64 with UVs) |
+| GPU | **100,000 triangles per frame**, with its own budget (the CPU does not pay per triangle) |
 | Logic | Fixed 60 Hz (or 30 with `-- fps: 30`) |
 | Sound | 8 voices: square, triangle, sawtooth, sine and noise |
 | Controls | D-pad, A, B, X, Y and START, from keyboard, touch screen or gamepad |
@@ -24,9 +33,106 @@ It is designed to run on low-end devices, such as an Android phone with 2 GB of 
 | 3D models | Imported `.glb` files (up to 64 per cartridge, 20,000 triangles each), with their texture and animation |
 | Saving | Persistent per-game `savedata` / `loaddata` (numbers, strings, tables) |
 
-It uses neither WebGL nor external dependencies. The browser only copies a 1.9 MB framebuffer per frame, so
-it works on very modest GPUs. A typical frame of the examples takes between 0.3 and 1.7 ms on a desktop PC.
-On very slow phones, `-- fps: 30` or a lower resolution is advisable (`-- res: 400x300` draws 4 times fewer pixels).
+The hardware is the same in both consoles: a game can do exactly the same things in either one. The full
+rules of the specification are in [`SPEC.md`](SPEC.md).
+
+## Web and native: two consoles, one cartridge
+
+| | Web console | Native console |
+|---|---|---|
+| Where | `src/`, `web/player.html`, `web/ide.html`, `cli/r64.js` | `native/` (`r64n`), and `web/native/` as WebAssembly |
+| Lua | Own Lua 5.3 compiler: Lua is translated to JavaScript when the cartridge is loaded | Official Lua 5.3.6, whose bytecode is translated to **R64 ASM** |
+| Builds | `.r64` v5: the Lua source code travels in the cartridge (the IDE can open it again) | `.r64` v6: only R64 ASM, without the source code (`--source` makes a v5) |
+| Runs | v2 to v6 (v6 with its own R64 CPU interpreter, `src/r64vm.js`) | v2 to v6 (v5 is compiled with the official Lua when it loads) |
+| Drawing | Software rasterizer in JavaScript: the browser only receives a 1.9 MB framebuffer per frame, so it works on very modest GPUs (no WebGL) | **OpenGL** (ES 2.0 on the board, 2.1 on macOS) and the same software rasterizer, in C, as the reference. The tests check that both give the same image |
+| CPU budget | Measured and reported, but a frame that goes over is **not** held back | **Enforced**: the game pauses in the middle of the frame and goes on in the next one (it slows down, like a real console) |
+| RAM | No limit | 16 MB: going over gives "not enough memory" |
+| Numbers | `10 / 2` prints `5` | `10 / 2` prints `5.0`, like any Lua 5.3 |
+| Extras | IDE, touch controls, standalone HTML export | 4 joysticks, full keyboard, `coroutine` and `utf8`, `r64n bench` |
+
+**Which one to use:**
+- To **write** a game, the web IDE (or any editor plus `r64n run game.lua`).
+- To **play on a phone**, the web player.
+- To **check that a game fits** in the console, the native one: it is the one that enforces the CPU and the RAM.
+  `r64n run game.lua --strict` turns any frame that goes over into an error with the line.
+
+The native console has its own manual: [`native/README.md`](native/README.md).
+
+## The R64 CPU
+
+The console has a virtual processor, the **R64 CPU**, with its own instruction set (R64 ASM). It is there so that
+a game costs the same on every device: a slow phone and a fast PC run the same number of cycles per frame, and
+only the real time changes.
+
+```
+game.lua ──► official Lua compiler ──► Lua bytecode ──► translator + verifier ──► R64 ASM ──► v6 cartridge
+                                                                                      │
+                                                         r64n dump game.r64  ◄────────┘   (disassembler)
+```
+
+- **Clock:** 12 MHz, that is **200,000 cycles per frame** at 60 fps (400,000 with `-- fps: 30`).
+- **Registers:** 64-bit (integers, doubles or references to tables, strings and functions), up to 250 per function.
+- **Instructions:** 32 bits each, 49 opcodes. Each one has a cost: `ADD` 1 cycle, a table read (`LDT`) 3, a
+  division 4, `CALL` 10, creating a table 10, a closure 15, a power 20.
+- **The BIOS:** the console functions (`cls`, `text`, `glPush`, `glMesh`, `btn`, `beep`…) are BIOS services
+  written in C. Lua does not see them as normal globals: the translator turns `glPush()` into a single
+  `SYS glPush` instruction that calls service number 0x51 directly. Each service has its own cost
+  (`glPush` 5, `glTurn` 8, `glMesh` 20, `text` 10 plus 1 per character, `savedata` 100). That is why the
+  `gl*` functions are not in any library file and the compiler does not complain about them: they are part of
+  the machine, and their names cannot be replaced (`glPop = 5` is an error).
+- **The GPU is apart:** drawing a mesh costs the CPU only the 20 cycles of `glMesh`, whatever its size. Triangles
+  are counted against the GPU's own budget of 100,000 per frame.
+- **Safety:** before running a cartridge, the console verifies all its R64 ASM (opcodes, registers, constants,
+  jumps and BIOS services). A cartridge cannot carry Lua bytecode nor touch files or the system, so loading
+  someone else's cartridge is safe.
+
+**When a frame goes over 200,000 cycles,** the native console pauses the game in the middle of the frame and
+resumes it on the next screen refresh: the game slows down instead of skipping logic. An infinite loop leaves the
+console at 100 % CPU without hanging the emulator. Over 100,000 triangles, the frame lasts as many frames as the
+GPU needs.
+
+**In the web console** v6 cartridges run their R64 ASM with the exact same cycle counts. For v5 cartridges (with
+source code) the compiler estimates the cycles of each block of JavaScript it generates, so `cpuuse()`, the F3
+bars and the warnings give almost the same numbers as the native console.
+
+**Measuring a game:**
+```lua
+text(string.format("CPU %d%%  GPU %d%%", cpuuse() * 100, gpuuse() * 100), 8, 8, WHITE)
+```
+- F3 shows the CPU and GPU bars in both consoles (and `r64n run --meters`).
+- `r64n test game.lua --frames 600` prints the average and worst CPU, GPU, RAM and VRAM.
+
+| Game | CPU (average / worst frame) |
+|---|---|
+| Hello 3D | 0.5 % |
+| Fortress 64 | 14 % / 21 % |
+| Rolo Rush | 7 % / 25 % |
+| Dungeon 64 (100 zombies) | 28 % / 34 % |
+
+The instruction set, the encoding, every cost and every BIOS service are in [`native/CPU.md`](native/CPU.md).
+
+## Examples
+
+| | Game | What it shows |
+|---|---|---|
+| 01 | Hello 3D | 3D primitives with 2D text on top |
+| 02 | Star Tunnel | A complete small game: dodge the blocks, with a saved record |
+| 03 | Gem Forest | First-person walking, billboards (`glSpr`) and a minimap |
+| 04 | Platforms | PNG sprite sheets |
+| 05 | Dungeon 64 | Textured 3D dungeon with animated `.glb` models |
+| 06 | Bounce | Paddle tennis for 1 or 2 players, custom PNG font |
+| 07 | Sun Road | Racing on a road generated as you go, with themes |
+| 08 | Wrecker | 2D rigid-body physics (`lib/physics.lua`): a crane with a wrecking ball |
+| 09 | Fortress 64 | Quake-style world: BSP, baked colored light, collisions (`lib/bsp.lua`) |
+| 10 | Rolo Rush | Fast 3D platformer with momentum physics: loops, banked turns, jumps |
+
+**Rolo Rush** keeps its whole level as code: a list of pieces (straights, banked turns, hills, loops, ramps and
+gaps) becomes a track sampled every meter, each sample with its own frame (forward, up and right). On the track,
+the player is "meters along it" and "meters to the side": gravity along the track speeds him up or slows him
+down, and the normal force (speed² × curvature, minus gravity along the up vector) decides whether he stays
+on it. At the top of a loop that force is only positive with enough speed, so a slow armadillo falls off; the
+crest of a fast hill or the lip of a ramp throws him into the air, where he is a free 3D point until he lands.
+Everything (track, models, clouds and islands) is built with `glMkMesh` at startup, so the cartridge weighs 41 KB.
 
 ## Quick start
 
@@ -42,6 +148,14 @@ node cli/r64.js js examples/01_hello.lua                # show the generated Jav
 npm run build             # compiles examples/ -> roms/ and web/examples.js
 node tools/art.js         # regenerates the PNG art of the examples (drawn by code)
 npm test                  # tests for the language, the ROMs, the GPU and the examples
+
+# native console (needs SDL2: brew install sdl2 / apt install libsdl2-dev)
+cd native && make
+./r64n run ../examples/10_rolo.lua          # play straight from the code (F3: CPU/GPU bars)
+./r64n build ../examples/10_rolo.lua        # -> v6 cartridge (R64 ASM)
+./r64n test ../examples/10_rolo.lua --frames 600 --press A,UP   # CPU, GPU, RAM and VRAM used
+make test                                   # native tests
+make web                                    # the native console as WebAssembly, in web/native/
 ```
 
 ### PNG images
@@ -153,7 +267,18 @@ end
 - `style`: animated light, like Quake's light styles: `1` torch flicker, `2` slow pulse, `3` candle, `4` strobe, `5` failing fluorescent.
 - `pattern`: an animated light of your own, with letters from `a` (dark) through `m` (normal) to `z` (double), 10 per second. For example `"mmamammmmammamamaaamammma"`.
 
-Surfaces lit mostly by an animated light go into meshes of their own, and `world:draw` changes their brightness every frame with `glAmbient`. In the fortress, colored and animated light raised the meshes from 109 to 238 (out of 512) and the triangles from 17,000 to 20,900.
+Surfaces lit mostly by an animated light go into meshes of their own, and `world:draw` changes their brightness every frame with `glAmbient`.
+
+**Smoother light:** `levels` sets how many light levels there are (8 by default) and `levelgamma` how they are spread: above 1 puts more of them in the dark range, where the eye notices the steps most. The fortress uses 12 levels with `levelgamma` 1.6.
+
+**Light for objects:** the compiler also measures the light (with its color and its animated style) on a grid of points every 2 m (`probe`, in units). `world:lightAt(x, y, z)` blends the nearest points and returns `r, g, b` from 0 to 1, so an object takes the light of the place where it is, as Quake does with its models.
+
+**Effects:**
+- `world:glow(x, y, z, size, tint)` draws a halo with the color of a light, if the atlas has a cell named `glow` (it gets tinted like the rest). Light entities carry their `tint` and their animated style (`lstyle`); `world:style(id)` gives the current value of a style.
+- `world:surfaces("*lava")` gives the tops of the brushes with that texture (the fortress makes embers rise from them).
+- `world:zoneDrawn(zone)` says whether a zone was drawn in the last frame, to skip effects nobody can see.
+
+In the fortress, the colored and animated light, the 12 levels and the effects raised the meshes from 109 to 321 (out of 512) and the triangles from 17,000 to 23,900.
 
 Point entities reach the game through `world:entities(class)`, with `x, y, z` in meters and all their keys.
 
@@ -161,10 +286,10 @@ Point entities reach the game through `world:entities(class)`, with `x, y, z` in
 - `world:trace` moves a box up to the first thing it touches.
 - `world:move` adds Quake's physics: acceleration, friction, gravity, jumping, sliding along walls, steps up to 18 units and slopes up to 45°.
 
-**Cost in the fortress (16 colored lights, 4 of them animated, 86 brushes, 20,900 triangles):**
-- It uses between 5 and 12% of the CPU and up to 15,500 triangles per frame.
-- It takes 1.4 MB of VRAM.
-- The cartridge weighs 1.5 MB because the map travels as Lua tables.
+**Cost in the fortress (16 colored lights, 4 of them animated, 86 brushes, 23,900 triangles, halos, shadows and embers):**
+- It uses 12-14% of the CPU on average (21% at the worst moment) and up to 17,000 triangles per frame.
+- It takes 2.2 MB of VRAM: the atlas has 64×64 cells (64 texels per meter, faces at scale 0.5 with `"lightstep" "32"` so the light grid stays at half a meter), and there are 4 tinted copies of it.
+- The cartridge weighs 2.4 MB because the map travels as Lua tables, along with the 4 atlases.
 
 **To play on Android** there are three ways:
 1. Export the game with `r64 export`, copy the `.html` to the phone and open it in Chrome. It works offline.
@@ -198,10 +323,11 @@ returns, metatables (`__index`, `__add`, `__call`, `__tostring`, …), `goto`, `
 `string` (with Lua patterns), `table`, `math` and `os.time`/`os.clock` libraries.
 
 Differences from desktop Lua:
-- There is no `coroutine`, `io`, `require` or `debug`. To use a library from [`lib/`](lib/) (for example, the
+- There is no `io`, `require` or `debug` (and no `coroutine` in the web console; the native one has it). To use a library from [`lib/`](lib/) (for example, the
   physics in `lib/physics.lua`), write `-- include: physics` and it is put into the cartridge when it is built.
-- Numbers are double precision: `10 / 2` prints `5`, not `5.0`, and the bitwise operators work
-  on 32 bits.
+- In the web console numbers are double precision: `10 / 2` prints `5`, not `5.0`, and the bitwise operators
+  work on 32 bits. The native console uses official Lua and prints `5.0`; to show numbers on screen, use
+  `math.floor` or `string.format`, and both look the same.
 - `load` only accepts strings.
 
 The console adds global functions for graphics, input, sound and saving.
@@ -212,6 +338,8 @@ The full reference of the console functions, the constants and the colors is in
 [`LANGUAGE.md`](LANGUAGE.md), in the IDE's **Reference** tab and in [`src/api.js`](src/api.js).
 
 ## Architecture
+
+**Web console:**
 
 | File | Role |
 |---|---|
@@ -230,16 +358,32 @@ The full reference of the console functions, the constants and the colors is in
 | `lib/` | Lua libraries to include in games (`physics.lua`, `bsp.lua`) |
 | `tools/map.js` | Compiles Quake-style `.map` levels into Lua data for `lib/bsp.lua` |
 | `cli/models.js` / `jpeg.js` | Reads the `.glb` files of the game folder and their JPEG textures (in the browser, the browser itself reads them) |
+| `src/r64vm.js` | R64 CPU interpreter for v6 cartridges (R64 ASM) |
 
-Generated code cannot touch the browser. Local names are renamed (`x` → `x$12`),
+**Native console** (details in [`native/README.md`](native/README.md)):
+
+| File | Role |
+|---|---|
+| `native/lua/` | Official Lua 5.3.6 |
+| `native/src/r64asm.c` | R64 CPU: Lua bytecode → R64 ASM translator, verifier, loader and disassembler |
+| `native/src/console.c` | The console: memory limit, cycles, BIOS functions, saves and synthesizer |
+| `native/src/gpu.c` / `glr.c` | Software rasterizer (the reference) and OpenGL ES renderer |
+| `native/src/cart.c` / `model.c` | Cartridges v2 to v6 and `.glb` models |
+| `native/src/main.c` | Command line and SDL2 (window, keyboard, joysticks, audio) |
+| `native/bench/` | Cartridges that push the console to its limit (`r64n bench`) |
+
+**Shared:** `lib/` (Lua libraries for games), `tools/` (`art.js`, `map.js`, `glb2r64.js`), `examples/`, `roms/`
+(the built examples), `test/` (web tests) and `native/tests/` (native tests).
+
+In the web console, generated code cannot touch the browser. Local names are renamed (`x` → `x$12`),
 globals live in the `_G` table, and the ROM stores the **Lua program, never JavaScript**. That is why loading
 someone else's ROM is safe.
 
-### `.r64` format (version 5)
+### `.r64` format (versions 5 and 6)
 The file contains, in order:
 - `"R64"\x1A`, version, fps, width and height
 - title and author
-- Lua program (UTF-8). The native console's version 6 carries R64 ASM instead, without the source code
+- the program: Lua source code (UTF-8) in version 5, R64 ASM in version 6
 - images: name, size and RLE-compressed RGBA pixels (runs of a count and 4 bytes R, G, B, A)
 - 3D models, only if there are any: name, texture, frames, 16-bit positions inside their box, indices, colors and UVs (details in `src/model.js`). Older consoles ignore them
 - CRC32
@@ -252,7 +396,8 @@ Versions 2, 3 and 4 (64-color palette, images stored as RLE palette indices) are
 - Sprite and mesh editor inside the IDE.
 - Music tracker or `note` sequencer.
 - Package the player as an APK (WebView or Capacitor) or as an installable PWA.
-- Native port of the emulator (C + SDL) that reads the same `.r64`.
+- Measure the native console on the Orange Pi Zero 3 and make the cost of drawing depend on the pixels painted
+  (see "Measuring the console at its limit" in `native/README.md`).
 
 ## License
 
