@@ -9,7 +9,8 @@
 //  lstr    program: v2/v3 Lua code (lstr = u32 length + UTF-8 bytes);
 //          v4/v6 R64 ASM for the R64 CPU, without the source code (run by r64vm.js, see native/CPU.md)
 //  u16     #images  { str name, u16 width, u16 height, u32 #bytes, RLE }   (since version 3)
-//  [u16    #models { ... }]   3D models converted from .glb, only if there are any (see model.js)
+//  [u16    #models { ... }]   3D models converted from .glb, only if there are models or sounds (see model.js)
+//  [u16    #sounds { ... }]   recorded sounds (.wav), only if there are any (see sound.js)
 //  u32     CRC32 of everything above
 //
 // Images of v3/v4 are stored as palette indices (0-63, 255 = transparent) compressed with RLE:
@@ -236,8 +237,9 @@
       const data = colors === 'rgba' ? rle32Encode(im.rgba) : rleEncode(im.px);
       w.str(im.name); w.u16(im.w); w.u16(im.h); w.u32(data.length); w.bytes(data);
     }
-    const models = rom.models || [];
-    if (models.length) { R64.checkModels(models, imgs); R64.writeModels(w, models); }
+    const models = rom.models || [], sounds = rom.sounds || [];
+    if (models.length || sounds.length) { R64.checkModels(models, imgs); R64.writeModels(w, models); }
+    if (sounds.length) { R64.checkSounds(sounds); R64.writeSounds(w, sounds); }
     w.u32(crc32(w.buf, w.n));
     return w.buf.slice(0, w.n);
   };
@@ -280,11 +282,13 @@
     }
     let models = [];
     if (fmt >= 3 && r.n < r.b.length) { models = R64.readModels(r); R64.checkModels(models, images); }
+    const sounds = fmt >= 3 && r.n < r.b.length ? R64.readSounds(r) : [];
+    if (r.n !== r.b.length) throw new Error('corrupt ROM (unexpected data at the end)');
     if (r64) {
       R64.checkImages(images);
-      return { images, models, title, author, fps: fps === 30 ? 30 : 60, w, h, src: null, js: null, r64, colors };
+      return { images, models, sounds, title, author, fps: fps === 30 ? 30 : 60, w, h, src: null, js: null, r64, colors };
     }
-    const rom = R64.compile(src, { title, author, images, models, colors });
+    const rom = R64.compile(src, { title, author, images, models, sounds, colors });
     rom.fps = fps === 30 ? 30 : 60;
     rom.w = w; rom.h = h;
     return rom;

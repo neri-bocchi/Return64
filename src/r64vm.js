@@ -26,6 +26,7 @@
     0x65: ['glTri', 15], 0x66: ['glTriT', 15], 0x67: ['glLine', 15], 0x68: ['glSpr', 15], 0x69: ['glTile', 15],
     0x6A: ['glMkMesh', 20], 0x6B: ['glMesh', 20], 0x6C: ['glProject', 15], 0x6D: ['glModel', 20],
     0x80: ['btn', 2], 0x81: ['btnp', 2], 0x82: ['key', 2], 0x83: ['keyp', 2], 0x84: ['textin', 5], 0x85: ['pads', 2], 0x90: ['beep', 10], 0x91: ['note', 10],
+    0x92: ['sound', 10], 0x93: ['sfx', 10], 0x94: ['sfxstop', 5],
   };
   // name -> BIOS service number (the canonical names above are the English ones)
   const BIOS_NUM = {};

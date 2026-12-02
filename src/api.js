@@ -81,6 +81,9 @@
     // Sound
     ['beep', '(freq, dur, [wave], [vol])', 'Tone. wave: 0 square 1 triangle 2 sawtooth 3 sine 4 noise', 'sound'],
     ['note', '(note, dur, [wave], [vol])', 'Plays a note like "C4", "F#3"', 'sound'],
+    ['sound', '(name)', 'Id of a recorded sound in the cartridge ("jump" for jump.wav), or nil', 'sound'],
+    ['sfx', '(snd, [vol], [speed], [loop])', 'Plays a recorded sound (id or name). vol 0..1 (1 by default), speed 1 = normal (2 = an octave higher), loop = true repeats it until sfxstop. Uses one of the 8 voices. Returns a handle for sfxstop', 'sound'],
+    ['sfxstop', '([handle])', 'Stops a sound started with sfx; with no handle, all of them', 'sound'],
   ];
 
   // Backward compatibility: Spanish names from v0.2 (do not use in new code).

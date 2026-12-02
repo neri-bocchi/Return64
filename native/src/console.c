@@ -31,12 +31,43 @@ void audio_beep(Audio *a, float freq, float dur, int wave, float vol) {
   for (int i = 0; i < VOICES; i++) { if (a->v[i].left <= 0) { best = i; break; } if (a->v[i].left < a->v[best].left) best = i; }
   Voice *v = &a->v[best];
   v->freq = freq; v->phase = 0; v->vol = vol; v->wave = wave; v->left = (int)(dur * a->rate);
+  v->pcm = NULL; v->id = 0;
+}
+void audio_play(Audio *a, const Sound *s, float vol, float speed, int loop, uint32_t id) {
+  if (!s || !s->n || !(speed > 0)) return;
+  vol = vol < 0 ? 0 : vol > 1 ? 1 : vol;
+  int best = 0;   /* a free voice, or the one closest to finishing (a loop counts as never finishing) */
+  for (int i = 0; i < VOICES; i++) { if (a->v[i].left <= 0) { best = i; break; } if (a->v[i].left < a->v[best].left) best = i; }
+  Voice *v = &a->v[best];
+  v->pcm = s->pcm; v->len = s->n; v->pos = 0; v->step = (double)s->rate / a->rate * speed; v->loop = loop; v->id = id;
+  v->vol = vol;
+  double left = s->n / v->step + 1;
+  v->left = loop || left > 2e9 ? 0x7fffffff : (int)left;
+}
+void audio_stop(Audio *a, uint32_t id) {
+  for (int i = 0; i < VOICES; i++) { Voice *v = &a->v[i]; if (v->pcm && (!id || v->id == id)) { v->left = 0; v->pcm = NULL; } }
 }
 void audio_mix(Audio *a, float *out, int n) {
   for (int i = 0; i < n; i++) out[i] = 0;
   for (int k = 0; k < VOICES; k++) {
     Voice *v = &a->v[k];
     if (v->left <= 0) continue;
+    if (v->pcm) {                  /* recorded sound: linear interpolation */
+      for (int i = 0; i < n && v->left > 0; i++) {
+        uint32_t j = (uint32_t)v->pos;
+        if (j >= v->len) {
+          if (!v->loop) { v->left = 0; break; }
+          v->pos -= v->len * floor(v->pos / v->len); j = (uint32_t)v->pos;
+        }
+        float f = (float)(v->pos - j);
+        int nx = j + 1 < v->len ? v->pcm[j + 1] : v->loop ? v->pcm[0] : v->pcm[j];
+        out[i] += (v->pcm[j] * (1 - f) + nx * f) * (1.0f / 32768) * v->vol * 0.5f;
+        v->pos += v->step;
+        if (!v->loop) v->left--;
+      }
+      if (v->left <= 0) v->pcm = NULL;
+      continue;
+    }
     float step = v->freq / a->rate;
     for (int i = 0; i < n && v->left > 0; i++, v->left--) {
       float s, p = v->phase;
@@ -716,6 +747,46 @@ static int f_note(lua_State *L) {
   return 0;
 }
 
+/* recorded sounds (.wav of the cartridge) */
+static int f_sound(lua_State *L) {
+  Console *c = CON(L);
+  const char *n = luaL_checkstring(L, 1);
+  for (int k = 0; k < c->cart->nsounds; k++) if (!strcmp(c->cart->sounds[k].name, n)) { lua_pushinteger(L, k + 1); return 1; }
+  lua_pushnil(L);
+  return 1;
+}
+static const Sound *snd_arg(lua_State *L, int i) {
+  Console *c = CON(L);
+  if (lua_type(L, i) == LUA_TSTRING) {
+    const char *n = lua_tostring(L, i);
+    for (int k = 0; k < c->cart->nsounds; k++) if (!strcmp(c->cart->sounds[k].name, n)) return &c->cart->sounds[k];
+    char list[400] = "";
+    for (int k = 0; k < c->cart->nsounds; k++) { strncat(list, k ? ", " : "", sizeof list - strlen(list) - 1); strncat(list, c->cart->sounds[k].name, sizeof list - strlen(list) - 1); }
+    luaL_error(L, "no such sound: '%s' %s%s%s", n, c->cart->nsounds ? "(available: " : "(this cartridge has no sounds: put .wav files in the game folder", list, ")");
+    return NULL;
+  }
+  lua_Integer id = luaL_checkinteger(L, i);
+  if (id < 1 || id > c->cart->nsounds) luaL_error(L, "no such sound: %d", (int)id);
+  return &c->cart->sounds[id - 1];
+}
+static int f_sfx(lua_State *L) {
+  Console *c = CON(L);
+  const Sound *s = snd_arg(L, 1);
+  double vol = lua_isnoneornil(L, 2) ? 1 : fnum(L, 2, 1), sp = lua_isnoneornil(L, 3) ? 1 : fnum(L, 3, 1);
+  vol = vol < 0 ? 0 : vol > 1 ? 1 : vol;
+  sp = sp < 0.05 ? 0.05 : sp > 8 ? 8 : sp;
+  uint32_t id = ++c->sfx_id;
+  if (c->sfx) c->sfx(c->user, s, (float)vol, (float)sp, lua_toboolean(L, 4), id);
+  lua_pushinteger(L, id);
+  return 1;
+}
+static int f_sfxstop(lua_State *L) {
+  Console *c = CON(L);
+  uint32_t id = lua_isnoneornil(L, 1) ? 0 : (uint32_t)luaL_checkinteger(L, 1);
+  if (c->sfxstop) c->sfxstop(c->user, id);
+  return 0;
+}
+
 /* ================= safe environment ================= */
 static int f_load(lua_State *L) {
   /* load only accepts text (never binary bytecode, which could corrupt the console) */
@@ -739,7 +810,8 @@ static const luaL_Reg NATIVES[] = {
   {"glSize", f_glSize}, {"glCube", f_glCube}, {"glPlane", f_glPlane}, {"glPyramid", f_glPyramid}, {"glSphere", f_glSphere},
   {"glCyl", f_glCyl}, {"glTri", f_glTri}, {"glTriT", f_glTriT}, {"glLine", f_glLine}, {"glSpr", f_glSpr}, {"glTile", f_glTile},
   {"glTexture", f_glTexture}, {"glTexRepeat", f_glTexRepeat}, {"glMkMesh", f_glMkMesh}, {"glMesh", f_glMesh}, {"glProject", f_glProject}, {"glModel", f_glModel},
-  {"btn", f_btn}, {"btnp", f_btnp}, {"key", f_key}, {"keyp", f_keyp}, {"textin", f_textin}, {"pads", f_pads}, {"beep", f_beep}, {"note", f_note}, {"load", f_load},
+  {"btn", f_btn}, {"btnp", f_btnp}, {"key", f_key}, {"keyp", f_keyp}, {"textin", f_textin}, {"pads", f_pads}, {"beep", f_beep}, {"note", f_note},
+  {"sound", f_sound}, {"sfx", f_sfx}, {"sfxstop", f_sfxstop}, {"load", f_load},
   /* Backward compatibility: Spanish names from v0.2 (do not use in new code). Same functions; r64asm maps
      them to the same BIOS numbers as cpuuse/gpuuse */
   {"usocpu", f_cpu}, {"usogpu", f_gpu},

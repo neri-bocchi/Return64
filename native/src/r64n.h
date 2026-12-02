@@ -46,7 +46,8 @@
  *  [version 3+] u16 #images { str name, u16 width, u16 height, u32 bytes, RLE }
  *       v3/v4: RLE of palette indices (repeats 1-255, index 0-63 or 255 = transparent)
  *       v5/v6: RLE32 (repeats 1-255, R, G, B, A)
- *  [u16 #models { ... }]  only if there are models (see Model)
+ *  [u16 #models { ... }]  only if there are models or sounds (see Model)
+ *  [u16 #sounds { ... }]  only if there are sounds (see Sound)
  *  u32 CRC32 of everything above
  */
 #define MAX_IMAGES 64
@@ -78,6 +79,15 @@ typedef struct {
   uint16_t *pos; uint32_t *idx; uint8_t *cols; uint16_t *uv;
 } Model;
 
+/* Recorded sounds (.wav of the game folder, see src/sound.js). They go after the models, only if there are any
+ * (with a models section before them, even if it is empty):
+ *  u16 #sounds { str name, u32 rate (Hz), u8 bits (8 or 16), u32 #samples, data: mono, 8-bit unsigned or 16-bit signed } */
+#define MAX_SOUNDS 64
+#define SND_MIN_RATE 4000
+#define SND_MAX_RATE 48000
+#define SND_MAX_BYTES (8u * 1024 * 1024)   /* sample data of all the sounds, as stored */
+typedef struct { char name[33]; int rate, bits; uint32_t n; int16_t *pcm; } Sound;   /* pcm: always 16-bit in memory */
+
 typedef struct {
   char title[128], author[128];
   int fps, w, h;
@@ -86,6 +96,7 @@ typedef struct {
   uint8_t *obj; size_t objlen;  /* R64 ASM (v4 cartridges) */
   int nimages; Image images[MAX_IMAGES];
   int nmodels; Model models[MAX_MODELS];
+  int nsounds; Sound sounds[MAX_SOUNDS];
 } Cart;
 
 /* cart.c */
@@ -100,6 +111,9 @@ int glb_convert(const uint8_t *data, size_t len, const char *name, Model *out, I
                 char *warnings, size_t wlen, char *err, size_t errlen);
 void model_free(Model *m);
 void model_frame(const Model *m, int f, double scale, double rotate, float *t);
+
+/* wav.c: .wav -> mono sound (PCM 8/16/24/32 or float, any channels; over 48000 Hz resampled to 48000) */
+int wav_decode(const uint8_t *data, size_t len, Sound *out, char *err, size_t errlen);
 
 /* jpeg.c */
 int jpeg_decode(const uint8_t *data, size_t len, int *w, int *h, uint8_t **rgba, char *err, size_t errlen);

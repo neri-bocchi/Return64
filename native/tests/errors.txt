@@ -12,3 +12,5 @@ function update()|  glPop = 5|end => line 2: 'glPop' is a console function: it c
 function print() end => line 1: 'print' is a console function
 rawset(_G, "cls", 1) => line 1: 'cls' is a console function
 setmetatable(_G, nil) => cannot change the metatable of the globals
+function update()|  sfx("boom")|end => line 2: no such sound: 'boom' (this cartridge has no sounds: put .wav files in the game folder)
+sfxstop("x") => line 1: bad argument #1 to 'sfxstop'

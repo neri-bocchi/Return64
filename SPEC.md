@@ -19,13 +19,14 @@ The specification is **frozen**: it is not changed to make room for a game. Ther
 | Colors | **32-bit `0xRRGGBBAA`**: 8 bits per channel plus **alpha 0-255** with blending everywhere (2D, images, text, 3D). Light and fog in 3D |
 | 3D | z-buffer, flat per-face shading, perspective-correct textures with crisp pixels, linear fog, billboards |
 | Frames | **60** per second (or 30 with `-- fps: 30`) |
-| Sound | **8 voices**: square, triangle, sawtooth, sine and noise |
+| Sound | **8 voices**: square, triangle, sawtooth, sine and noise, or a recorded sound |
+| Recorded sounds | up to **64 per cartridge** (from `.wav`), mono, 4,000 to 48,000 Hz, 8 or 16 bits, **8 MB** of samples in total |
 | Input | **4 players** (D-pad, A, B, X, Y, START) and a full keyboard (64 keys and text) that is added to player 1 |
 | Images | up to **64 per cartridge**, up to 1024×1024 (4 million pixels in total), RGBA with alpha |
 | 3D models | up to **64 per cartridge** (from `.glb`), up to 20,000 triangles and 64 animation frames; their texture is one more image. `glModel` charges and takes VRAM like `glMkMesh` |
 | Sprites | 256 defined by code (`sprdef`) |
 | Saving | per-game `savedata` / `loaddata` |
-| Cartridge | `.r64` v6: verified R64 ASM (no source code), RGBA images, models, title, resolution and CRC32; up to 16 MB |
+| Cartridge | `.r64` v6: verified R64 ASM (no source code), RGBA images, models, sounds, title, resolution and CRC32; up to 16 MB |
 
 ## Changes from v1
 

@@ -27,7 +27,8 @@ into **`.r64` cartridges**. The same cartridge runs in two consoles:
 | VRAM | 64 MB for images and meshes: 4 bytes per pixel, 40 bytes per triangle (64 with UVs) |
 | GPU | **100,000 triangles per frame**, with its own budget (the CPU does not pay per triangle) |
 | Logic | Fixed 60 Hz (or 30 with `-- fps: 30`) |
-| Sound | 8 voices: square, triangle, sawtooth, sine and noise |
+| Sound | 8 voices: square, triangle, sawtooth, sine and noise, or recorded `.wav` sounds (`sfx`) |
+| Recorded sounds | Imported `.wav` files (up to 64 per cartridge, 8 MB in total), mono, 4,000 to 48,000 Hz, 8 or 16 bits |
 | Controls | D-pad, A, B, X, Y and START, from keyboard, touch screen or gamepad |
 | Images | Imported PNGs (up to 64 per cartridge, 1024×1024 each), stored in the ROM with their colors and alpha |
 | 3D models | Imported `.glb` files (up to 64 per cartridge, 20,000 triangles each), with their texture and animation |
@@ -125,6 +126,7 @@ The instruction set, the encoding, every cost and every BIOS service are in [`na
 | 08 | Wrecker | 2D rigid-body physics (`lib/physics.lua`): a crane with a wrecking ball |
 | 09 | Fortress 64 | Quake-style world: BSP, baked colored light, collisions (`lib/bsp.lua`) |
 | 10 | Rolo Rush | Fast 3D platformer with momentum physics: loops, banked turns, jumps |
+| 11 | Sound Board | Recorded `.wav` sounds: effects at any speed and a music loop |
 
 **Rolo Rush** keeps its whole level as code: a list of pieces (straights, banked turns, hills, loops, ramps and
 gaps) becomes a track sampled every meter, each sample with its own frame (forward, up and right). On the track,
@@ -172,6 +174,24 @@ blit("background", 0, 0)              -- whole image
 sspr(h, 0, 0, 16, 16, x, y, 64, 64)   -- stretched crop
 glTile(h, 1, x, y, z, 1.5)             -- 3D billboard
 ```
+
+### Recorded sounds (.wav)
+
+```lua
+-- with jump.wav and music.wav in the game folder (or added in the IDE)
+local JUMP = sound("jump")              -- id (faster than the name), or nil
+sfx(JUMP)                                -- plays it once
+sfx("jump", 0.5, 1.5)                    -- half volume, 1.5x faster (higher)
+local m = sfx("music", 0.8, 1, true)     -- looped: returns a handle
+sfxstop(m)                               -- stops that one; sfxstop() stops all of them
+```
+
+- **How they get in:** same as PNGs. `r64 build game.lua` (and `r64n build`) includes the `.wav` files in the `game/` folder; in the IDE they are added with **＋ Add PNG, GLB or WAV** (with a ▶ button to listen). The file `jump.wav` becomes `sfx("jump")`.
+- **What is accepted:** PCM WAV of 8, 16, 24 or 32 bits or float, any number of channels (mixed down to mono), from 4,000 Hz. Over 48,000 Hz it is resampled to 48,000. 8-bit files stay 8-bit (1 byte per sample) and the rest become 16-bit (2 bytes). MP3 and OGG are not read: export them as WAV.
+- **Size:** it adds up fast. One second of 44,100 Hz 16-bit is 86 KB; at 22,050 Hz 8-bit it is 22 KB. For effects 22,050 Hz is plenty; all the sounds of a cartridge add up to 8 MB at most.
+- **Voices:** a recorded sound takes one of the same 8 voices as `beep` and `note`, until it ends or `sfxstop`.
+- **Cost:** `sound` and `sfx` cost 10 cycles and `sfxstop` 5. Mixing is done by the sound chip, not the CPU.
+- `tools/sfx.js` makes the sounds of example 11 by synthesis, as an example of creating them from code.
 
 ### 3D textures
 
@@ -349,6 +369,7 @@ The full reference of the console functions, the constants and the colors is in
 | `src/runtime.js` | Lua tables, metatables, multiple values, patterns and standard library |
 | `src/rom.js` | `.r64` binary format with CRC32 |
 | `src/model.js` | `.glb` models: conversion (mesh, texture atlas and animation), their place in the cartridge and `glModel` |
+| `src/sound.js` | `.wav` sounds: import (to mono, 8 or 16 bits) and their place in the cartridge |
 | `src/gpu.js` / `font.js` | Framebuffer, 2D, sprites, 3D pipeline and 3×5 font |
 | `src/io.js` | Keyboard, touch, gamepad and WebAudio audio |
 | `src/machine.js` | Ties everything together: console functions, fixed-step loop and saving |
@@ -366,13 +387,13 @@ The full reference of the console functions, the constants and the colors is in
 |---|---|
 | `native/lua/` | Official Lua 5.3.6 |
 | `native/src/r64asm.c` | R64 CPU: Lua bytecode → R64 ASM translator, verifier, loader and disassembler |
-| `native/src/console.c` | The console: memory limit, cycles, BIOS functions, saves and synthesizer |
+| `native/src/console.c` | The console: memory limit, cycles, BIOS functions, saves, synthesizer and sound mixer |
 | `native/src/gpu.c` / `glr.c` | Software rasterizer (the reference) and OpenGL ES renderer |
-| `native/src/cart.c` / `model.c` | Cartridges v2 to v6 and `.glb` models |
+| `native/src/cart.c` / `model.c` / `wav.c` | Cartridges v2 to v6, `.glb` models and `.wav` sounds |
 | `native/src/main.c` | Command line and SDL2 (window, keyboard, joysticks, audio) |
 | `native/bench/` | Cartridges that push the console to its limit (`r64n bench`) |
 
-**Shared:** `lib/` (Lua libraries for games), `tools/` (`art.js`, `map.js`, `glb2r64.js`), `examples/`, `roms/`
+**Shared:** `lib/` (Lua libraries for games), `tools/` (`art.js`, `map.js`, `glb2r64.js`, `sfx.js`), `examples/`, `roms/`
 (the built examples), `test/` (web tests) and `native/tests/` (native tests).
 
 In the web console, generated code cannot touch the browser. Local names are renamed (`x` → `x$12`),
@@ -385,7 +406,8 @@ The file contains, in order:
 - title and author
 - the program: Lua source code (UTF-8) in version 5, R64 ASM in version 6
 - images: name, size and RLE-compressed RGBA pixels (runs of a count and 4 bytes R, G, B, A)
-- 3D models, only if there are any: name, texture, frames, 16-bit positions inside their box, indices, colors and UVs (details in `src/model.js`). Older consoles ignore them
+- 3D models, only if there are any (or if there are sounds): name, texture, frames, 16-bit positions inside their box, indices, colors and UVs (details in `src/model.js`). Older consoles ignore them
+- recorded sounds, only if there are any: name, rate, bits (8 or 16), number of samples and the mono samples (details in `src/sound.js`)
 - CRC32
 
 Versions 2, 3 and 4 (64-color palette, images stored as RLE palette indices) are still read and look exactly as before. Version 1 ROMs (R64Script) are rejected with a clear message.

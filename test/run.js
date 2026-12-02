@@ -488,11 +488,12 @@ check('images: clear errors', () => {
 });
 
 // ---------- examples ----------
-// compiles with the PNGs and .glb models of its folder, like cli/r64.js build
+// compiles with the PNGs, .glb models and .wav sounds of its folder, like cli/r64.js build
 function compileExample(src, dir) {
   const { models, textures } = require('../cli/models.js').loadModelDir(dir, R64);
   const images = R64.withModelImages(fs.existsSync(dir) ? loadImageDir(dir, R64) : [], models, textures);
-  return R64.compile(src, { images, models, libs: require('../cli/libs.js').libsFor(dir + '.lua') });
+  const sounds = require('../cli/sounds.js').loadSoundDir(dir, R64);
+  return R64.compile(src, { images, models, sounds, libs: require('../cli/libs.js').libsFor(dir + '.lua') });
 }
 for (const f of fs.readdirSync(exDir).filter(f => f.endsWith('.lua'))) {
   check('example ' + f, () => {
@@ -1018,6 +1019,51 @@ check('rgba: test/alpha.lua matches test/alpha.png (shared with the native versi
   if (m.error) throw m.error;
   samePNG(m, path.join(__dirname, 'alpha.png'));
   eq(logs, [`${0xFF8000FF}\t${0xFF800040}\t${0x00FF0100}\ttrue`, `${0xFFFFFFFF}\t255\t${0xFF0000FF}\t0\t${0x55AAFFFF}`, '16744703\t2155823359\t0\t893802751']);
+});
+
+// ---------- recorded sounds (.wav) ----------
+const sndDir = path.join(__dirname, '..', 'native', 'tests', 'sound');
+function wavBytes(rate, ch, bits, n, fmt) {
+  const bps = bits / 8, b = Buffer.alloc(44 + n * ch * bps);
+  b.write('RIFF', 0); b.writeUInt32LE(36 + n * ch * bps, 4); b.write('WAVE', 8); b.write('fmt ', 12); b.writeUInt32LE(16, 16);
+  b.writeUInt16LE(fmt || 1, 20); b.writeUInt16LE(ch, 22); b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate * ch * bps, 28);
+  b.writeUInt16LE(ch * bps, 32); b.writeUInt16LE(bits, 34); b.write('data', 36); b.writeUInt32LE(n * ch * bps, 40);
+  for (let i = 0; i < n * ch; i++) { if (bits === 16) b.writeInt16LE(i % 2 ? 16000 : -16000, 44 + i * 2); else if (bits === 8) b[44 + i] = i % 2 ? 200 : 56; }
+  return new Uint8Array(b);
+}
+check('sounds: WAV import (8/16/24-bit, float, stereo to mono, over 48000 Hz resampled)', () => {
+  const list = fs.readdirSync(sndDir).sort().map(f => R64.decodeWAV(fs.readFileSync(path.join(sndDir, f)), R64.imageName(f)));
+  eq(list.map(s => [s.name, s.rate, s.bits, s.pcm.length]), [['coin', 11025, 8, 300], ['float', 44100, 16, 200], ['hi_rate', 48000, 16, 250], ['jump', 22050, 16, 600]]);
+  const st = R64.decodeWAV(wavBytes(8000, 2, 16, 10), 'st');   // left and right cancel out
+  eq(Array.from(st.pcm).every(v => v === 0), true);
+});
+check('sounds: round trip through the ROM (v5) and JSON, and cartridges without sounds do not change', () => {
+  const sounds = fs.readdirSync(sndDir).sort().map(f => R64.decodeWAV(fs.readFileSync(path.join(sndDir, f)), R64.imageName(f)));
+  const rom = R64.decodeROM(R64.encodeROM(R64.compile('print(1)', { sounds })));
+  eq(rom.sounds.map(s => [s.name, s.rate, s.bits, Array.from(s.pcm).join()]), sounds.map(s => [s.name, s.rate, s.bits, Array.from(s.pcm).join()]));
+  const j = R64.soundFromJSON(JSON.parse(JSON.stringify(R64.soundToJSON(sounds[0]))));
+  eq(Array.from(j.pcm), Array.from(sounds[0].pcm));
+  const plain = R64.encodeROM(R64.compile('print(1)', {}));
+  eq(R64.encodeROM(R64.compile('print(1)', { sounds: [] })).length, plain.length);
+});
+check('sounds: invalid WAV files and limits', () => {
+  const bad = (bytes, re) => { try { R64.decodeWAV(bytes, 'x'); } catch (e) { if (re.test(e.message)) return; throw e; } throw new Error('expected an error'); };
+  bad(new Uint8Array(20), /not a WAV/);
+  bad(wavBytes(2000, 1, 16, 10), /minimum is 4000/);
+  const adpcm = wavBytes(8000, 1, 16, 10); adpcm[20] = 2;
+  bad(adpcm, /unsupported WAV encoding/);
+  const big = { name: 'big', rate: 8000, bits: 16, pcm: new Int16Array(R64.SND_MAX_BYTES / 2 + 1) };
+  try { R64.checkSounds([big]); throw new Error('no error'); } catch (e) { if (!/maximum is 8 MB/.test(e.message)) throw e; }
+});
+check('sounds: sound, sfx and sfxstop (same output as the native version)', () => {
+  const sounds = fs.readdirSync(sndDir).sort().map(f => R64.decodeWAV(fs.readFileSync(path.join(sndDir, f)), R64.imageName(f)));
+  const logs = [];
+  const m = new R64.Machine({ onLog: s => logs.push(s), onError: () => {} });
+  m.load(R64.decodeROM(R64.encodeROM(R64.compile(fs.readFileSync(path.join(__dirname, '..', 'native', 'tests', 'sound.lua'), 'utf8'), { sounds }))));
+  m.step();
+  if (m.error) throw m.error;
+  eq(logs.join('\n') + '\n', fs.readFileSync(path.join(__dirname, '..', 'native', 'tests', 'sound.expected'), 'utf8'));
+  runtimeErr('sfx("boom")', /no such sound: 'boom'/);
 });
 
 // ---------- syntax of the web scripts ----------

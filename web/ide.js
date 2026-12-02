@@ -7,11 +7,13 @@
   const STORE = 'r64:ide:lua';
   const STORE_IMG = 'r64:ide:imgs';
   const STORE_MOD = 'r64:ide:models';
+  const STORE_SND = 'r64:ide:sounds';
   // Backward compatibility: storage key and entry fields used by v0.2 (Spanish names), still read on startup
   const STORE_MOD_OLD = 'r64:ide:modelos';
   const RGBA_CONSTANTS = R64.constantsFor('rgba');
   let images = [];   // [{name, w, h, rgba}] (PNGs keep their alpha) or {name, w, h, px} (palette, saved by older versions)
   let models = [];   // [{model, texture}] (converted .glb models; the texture is an image or null)
+  let sounds = [];   // [{name, rate, bits, pcm}] (.wav files, see src/sound.js)
 
   const TEMPLATE = `-- title: My game
 -- author: Me
@@ -82,7 +84,7 @@ end
     errorLine = 0;
     try {
       const all = R64.withModelImages(images, models.map(m => m.model), models.map(m => m.texture));
-      const rom = R64.compile(src.value, { images: all, models: models.map(m => m.model), libs: Object.assign({}, globalThis.R64_LIBS || {}, exLibs) });
+      const rom = R64.compile(src.value, { images: all, models: models.map(m => m.model), sounds, libs: Object.assign({}, globalThis.R64_LIBS || {}, exLibs) });
       const bytes = R64.encodeROM(rom);
       R64.decodeROM(bytes); // validates just like the real console
       $('sRom').textContent = (bytes.length / 1024).toFixed(1) + ' KB';
@@ -163,7 +165,7 @@ end
         }
         setFromRom(rom);
         setSource(withColorsLine(rom, rom.src));
-        print(`📂 ROM opened: "${rom.title}" with ${images.length} images and ${models.length} models`, 'ok');
+        print(`📂 ROM opened: "${rom.title}" with ${images.length} images, ${models.length} models and ${sounds.length} sounds`, 'ok');
       } catch (err) { print('Could not open the ROM: ' + err.message, 'err'); }
     } else setSource(await f.text());
   };
@@ -187,7 +189,7 @@ end
     sel.value = '';
     if (ex && confirmReplace()) {
       let exSrc = ex.src;
-      try { const rom = R64.decodeROM(R64.romFromBase64(ex.rom)); setFromRom(rom); exSrc = withColorsLine(rom, ex.src); } catch (e) { setImages([]); setModels([]); }
+      try { const rom = R64.decodeROM(R64.romFromBase64(ex.rom)); setFromRom(rom); exSrc = withColorsLine(rom, ex.src); } catch (e) { setImages([]); setModels([]); setSounds([]); }
       exLibs = ex.libs || {};
       setSource(exSrc);
       run();
@@ -299,6 +301,33 @@ end
     const tex = new Set((rom.models || []).map(m => m.image).filter(Boolean));
     setModels((rom.models || []).map(m => ({ model: m, texture: m.image ? rom.images.find(im => im.name === m.image) || null : null })));
     setImages(rom.images.filter(im => !tex.has(im.name)));
+    setSounds(rom.sounds || []);
+  }
+  function saveSounds() {
+    try { localStorage.setItem(STORE_SND, JSON.stringify(sounds.map(R64.soundToJSON))); }
+    catch (e) { print('Warning: the sounds do not fit in the browser storage; download the ROM so you do not lose them.', 'err'); }
+  }
+  function setSounds(list) { sounds = list || []; saveSounds(); renderImages(); }
+  function renderSounds() {
+    const list = $('sndList');
+    list.textContent = '';
+    sounds.forEach((snd, i) => {
+      const row = document.createElement('div');
+      row.className = 'imgrow';
+      const play = document.createElement('button');
+      play.textContent = '▶';
+      play.title = 'Listen';
+      play.onclick = () => { machine.audio.resume(); machine.audio.play(snd, 1, 1, false, -1 - i); };
+      const info = document.createElement('div');
+      info.className = 'grow';
+      info.innerHTML = `<code></code><br><span class="dim">${R64.soundSeconds(snd).toFixed(2)} s, ${snd.rate} Hz, ${snd.bits} bits, ${(snd.pcm.length * snd.bits / 8192).toFixed(1)} KB</span>`;
+      info.firstChild.textContent = `sfx("${snd.name}")`;
+      const del = document.createElement('button');
+      del.textContent = 'Remove';
+      del.onclick = () => { sounds.splice(i, 1); saveSounds(); renderImages(); };
+      row.append(play, info, del);
+      list.appendChild(row);
+    });
   }
   function saveModels() {
     try { localStorage.setItem(STORE_MOD, JSON.stringify(models.map(m => ({ model: R64.modelToJSON(m.model), texture: m.texture ? R64.imageToJSON(m.texture) : null })))); }
@@ -343,11 +372,12 @@ end
   }
   function renderImages() {
     renderModels();
-    const n = images.length + models.length;
+    renderSounds();
+    const n = images.length + models.length + sounds.length;
     $('nImg').textContent = n ? '(' + n + ')' : '';
     const list = $('imgList');
     list.textContent = '';
-    if (!images.length) { if (!models.length) list.innerHTML = '<p class="dim">This project has no images or models.</p>'; return; }
+    if (!images.length) { if (!models.length && !sounds.length) list.innerHTML = '<p class="dim">This project has no images, models or sounds.</p>'; return; }
     images.forEach((im, i) => {
       const row = document.createElement('div');
       row.className = 'imgrow';
@@ -393,6 +423,18 @@ end
   }
   $('fImg').onchange = async (e) => {
     for (const f of e.target.files) {
+      if (/\.wav$/i.test(f.name)) {
+        try {
+          const snd = R64.decodeWAV(new Uint8Array(await f.arrayBuffer()), R64.imageName(f.name));
+          const old = sounds.findIndex(x => x.name === snd.name);
+          const next = sounds.slice();
+          if (old >= 0) next[old] = snd; else next.push(snd);
+          R64.checkSounds(next);
+          sounds = next;
+          print(`🔊 Sound "${snd.name}" (${R64.soundSeconds(snd).toFixed(2)} s) added: play it with sfx("${snd.name}")`, 'ok');
+        } catch (err) { print(`Could not add ${f.name}: ${err.message}`, 'err'); }
+        continue;
+      }
       if (/\.glb$/i.test(f.name)) {
         try {
           const m = await readGLB(f);
@@ -422,6 +464,7 @@ end
     e.target.value = '';
     saveImages();
     saveModels();
+    saveSounds();
     renderImages();
   };
 
@@ -503,6 +546,7 @@ A face is visible when its vertices go clockwise as seen from the camera.</pre>`
       return { model: R64.modelFromJSON(o.model || o.modelo), texture: tex ? R64.imageFromJSON(tex) : null };
     });
   } catch (e) { models = []; }
+  try { sounds = JSON.parse(localStorage.getItem(STORE_SND) || '[]').map(R64.soundFromJSON); } catch (e) { sounds = []; }
   renderImages();
   let initial = null;
   try { initial = localStorage.getItem(STORE); } catch (e) { /* nothing */ }

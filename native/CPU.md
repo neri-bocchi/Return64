@@ -185,7 +185,9 @@ The cost is **CPU only, just for issuing the command**. Triangles and pixels are
 | **40** | `glCam` | 10 | | 85 | `pads` | 2 |
 | 41 | `glFov` | 5 | | **90** | `beep` | 10 |
 | 42 | `glLight` | 5 | | 91 | `note` | 10 |
-| 43 | `glAmbient` | 5 | | | | |
+| 43 | `glAmbient` | 5 | | 92 | `sound` | 10 |
+| | | | | 93 | `sfx` | 10 |
+| | | | | 94 | `sfxstop` | 5 |
 | 44 | `glLit` | 5 | | 6D | `glModel` | 20 + 2 per vertex of each frame |
 | 45 | `glCull` | 5 | | | | |
 | 46 | `glFog` | 5 | | | | |

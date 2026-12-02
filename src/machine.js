@@ -75,7 +75,8 @@
       this.callBudget = 0;      // what the current call started with
       this.lastCpu = 0; this.lastGpu = 0;   // usage of the last frame (1 = the whole budget)
       this.warnFrame = -1e9;
-      this.meters = !!opts.meters;   // CPU and GPU bars at the top right (F3 in the IDE and the player)
+      this.meters = !!opts.meters;
+      this.sounds = []; this.sfxId = 0;   // recorded sounds of the cartridge; last sfx handle   // CPU and GPU bars at the top right (F3 in the IDE and the player)
     }
 
     // Share of the CPU frame used so far. R64 (v4) cartridges count the exact cycles of the native version;
@@ -196,7 +197,29 @@
         // sound
         beep: (f, d, w, v) => { au.beep(f, d, w, v); },
         note: (n, d, w, v) => { const f = typeof n === 'number' ? n : R64.noteFreq(n); if (f > 0) au.beep(f, d, w, v); },
+        sound: (name) => { const i = self.sounds.findIndex(s => s.name === name); return i < 0 ? undefined : i + 1; },
+        sfx: (ref, v, sp, loop) => {
+          const s = self.sound(ref);
+          v = v === undefined || v === null ? 1 : Math.max(0, Math.min(1, +v || 0));
+          sp = sp === undefined || sp === null ? 1 : Math.max(0.05, Math.min(8, +sp || 1));
+          const id = ++self.sfxId;
+          au.play(s, v, sp, !!loop, id);
+          return id;
+        },
+        sfxstop: (h) => {
+          if (h !== undefined && h !== null && typeof h !== 'number') throw new Error("bad argument #1 to 'sfxstop' (number expected)");
+          au.stop(h || 0);
+        },
       };
+    }
+
+    // A sound of the cartridge by id (from 1) or name
+    sound(ref) {
+      const s = typeof ref === 'string' ? this.sounds.find(x => x.name === ref) : typeof ref === 'number' ? this.sounds[(ref | 0) - 1] : undefined;
+      if (!s && typeof ref !== 'string') throw new Error('no such sound: ' + String(ref));
+      if (!s) throw new Error(`no such sound: '${ref}' ` +
+        (this.sounds.length ? '(available: ' + this.sounds.map(x => x.name).join(', ') + ')' : '(this cartridge has no sounds: put .wav files in the game folder)'));
+      return s;
     }
 
     // savedata/loaddata key: 'r64:<title>:<key>'. This format is persistent (browser localStorage): do not change it.
@@ -220,6 +243,9 @@
       this.gpu.setMode(rgba);
       this.gpu.setImages(rom.images || []);
       this.gpu.models = rom.models || [];
+      this.sounds = rom.sounds || [];
+      this.sfxId = 0;
+      this.audio.stop(0);
       this.gpu.reset();
       this.gpu.cls(0);
       this.frameCount = 0;
@@ -418,6 +444,7 @@
 
     stop() {
       this.running = false;
+      if (this.audio) this.audio.stop(0);
       if (this.raf && typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(this.raf);
       this.raf = 0;
     }

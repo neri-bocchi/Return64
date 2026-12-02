@@ -257,6 +257,9 @@ There are 8 simultaneous voices. If all of them are busy, the new sound is dropp
 |---|---|
 | `beep(freq, dur, [wave], [vol])` | Tone of `freq` Hz (from 20 to 12,000) for `dur` seconds (from 0.01 to 4). `wave`: 0 square (default), 1 triangle, 2 sawtooth, 3 sine, 4 noise. `vol` from 0 to 1 (0.6 by default) |
 | `note(note, dur, [wave], [vol])` | Like `beep`, but with a note: `"C4"`, `"F#3"` or `"Bb2"`. Without an octave it uses 4. It also accepts a frequency as a number |
+| `sound(name)` | Id of the recorded sound `name.wav` of the cartridge, or `nil` if there is none |
+| `sfx(snd, [vol], [speed], [loop])` | Plays a recorded sound, by id or name. `vol` from 0 to 1 (1 by default); `speed` from 0.05 to 8 (1 = normal, 2 = twice as fast and an octave higher); with `loop` true it repeats until `sfxstop`. Returns a handle. An unknown name is an error |
+| `sfxstop([handle])` | Stops the sound of that handle (if it is still playing); with no handle, all the recorded sounds |
 
 ## 5. Differences from desktop Lua
 

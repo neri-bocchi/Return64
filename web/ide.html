@@ -97,11 +97,12 @@
     <div id="console" class="pane on"></div>
     <div id="images" class="pane">
       <div class="imgbar">
-        <label class="btn">＋ Add PNG or GLB<input type="file" id="fImg" accept="image/png,image/*,.glb" multiple hidden></label>
-        <span class="dim">Images (PNG, with alpha) and 3D models (.glb) travel inside the ROM. Palette cartridges (-- colors: palette) convert images to the 64-color palette.</span>
+        <label class="btn">＋ Add PNG, GLB or WAV<input type="file" id="fImg" accept="image/png,image/*,.glb,.wav,audio/wav" multiple hidden></label>
+        <span class="dim">Images (PNG, with alpha), 3D models (.glb) and sounds (.wav) travel inside the ROM. Palette cartridges (-- colors: palette) convert images to the 64-color palette.</span>
       </div>
       <div id="imgList"></div>
       <div id="modList"></div>
+      <div id="sndList"></div>
       <pre class="hint">local h = image("hero")    -- hero.png
 grid(h, 16, 16)            -- 16x16 sprite sheet
 tile(h, 1, x, y, 3)        -- cell 1, scale 3
@@ -109,7 +110,9 @@ local car = glModel("car", {height = 1.3})   -- car.glb (with its texture)
 glMesh(car)
 blit("background", 0, 0)   -- whole image
 sspr(h, 0, 0, 16, 16, x, y, 64, 64)   -- stretched region
-glTile(h, 2, x, y, z, 1.5) -- 3D billboard</pre>
+glTile(h, 2, x, y, z, 1.5) -- 3D billboard
+sfx("jump")                -- jump.wav
+local m = sfx("music", 0.6, 1, true)   -- looped, until sfxstop(m)</pre>
     </div>
     <div id="docs" class="pane"></div>
   </aside>
@@ -121,6 +124,7 @@ glTile(h, 2, x, y, z, 1.5) -- 3D billboard</pre>
 <script src="../src/r64vm.js"></script>
 <script src="../src/rom.js"></script>
 <script src="../src/model.js"></script>
+<script src="../src/sound.js"></script>
 <script src="../src/font.js"></script>
 <script src="../src/gpu.js"></script>
 <script src="../src/io.js"></script>

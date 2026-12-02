@@ -79,6 +79,19 @@ if $R test "$T/mod.r64" --frames 1 2>/dev/null | grep -v '^OK' | diff -q tests/m
 printf 'glTF' > "$T/bad.glb"; mkdir -p "$T/bad"; cp "$T/bad.glb" "$T/bad/x.glb"; printf 'print(1)' > "$T/bad.lua"
 case "$($R build "$T/bad.lua" -o "$T/bad.r64" 2>&1)" in *"x.glb"*) pass ;; *) fail "a broken .glb model gives a clear error" ;; esac
 
+# recorded sounds (.wav): sound, sfx and sfxstop, and the cartridge section (same on the web, byte for byte)
+if $R test tests/sound.lua --img tests/sound --frames 1 2>/dev/null | grep -v '^OK' | diff -q tests/sound.expected - >/dev/null; then pass; else fail "wav sounds"; fi
+if $R build tests/sound.lua --img tests/sound -o "$T/snd6.r64" >/dev/null 2>&1 &&
+   $R test "$T/snd6.r64" --frames 1 2>/dev/null | grep -v '^OK' | diff -q tests/sound.expected - >/dev/null; then pass; else fail "wav sounds from a v6 cartridge"; fi
+if command -v node >/dev/null 2>&1; then
+  if node ../cli/r64.js run tests/sound.lua --img tests/sound --frames 1 2>/dev/null | sed -n 's/^log: //p' | diff -q tests/sound.expected - >/dev/null; then pass; else fail "wav sounds in the web version"; fi
+  if $R build tests/sound.lua --img tests/sound --source -o "$T/snd5.r64" >/dev/null 2>&1 && node ../cli/r64.js build tests/sound.lua --img tests/sound -o "$T/sndw.r64" >/dev/null 2>&1 &&
+     cmp -s "$T/snd5.r64" "$T/sndw.r64"; then pass; else fail "wav sounds: the native cartridge and the web one are equal"; fi
+  if node ../cli/r64.js run "$T/snd6.r64" --frames 1 2>/dev/null | sed -n 's/^log: //p' | diff -q tests/sound.expected - >/dev/null; then pass; else fail "web version runs a native cartridge with sounds"; fi
+fi
+mkdir -p "$T/badw"; printf 'RIFFxxxxWAVEjunk' > "$T/badw/x.wav"; printf 'print(1)' > "$T/badw.lua"
+case "$($R build "$T/badw.lua" -o "$T/badw.r64" 2>&1)" in *"x.wav"*"WAV"*) pass ;; *) fail "a broken .wav gives a clear error" ;; esac
+
 # color v2: RGBA cartridges (v5/v6, the default) and palette ones (v2-v4, "-- colors: palette")
 # - colors.lua: constants, rgb(), pget, wrap-around, alpha in 2D, images, sprites, fonts and 3D, glFog(-1)
 if $R test tests/colors.lua --frames 2 2>/dev/null | diff -u tests/colors.expected - > "$T/diff"; then pass; else fail "RGBA colors"; cat "$T/diff"; fi

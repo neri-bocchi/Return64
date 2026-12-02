@@ -5,10 +5,17 @@
 #include "gpu.h"
 
 #define VOICES 8
-typedef struct { float freq, phase, vol; int left, wave; uint32_t noise; float noiseval; } Voice;
+/* A voice plays a tone (beep/note) or, if pcm is set, a recorded sound (sfx) */
+typedef struct {
+  float freq, phase, vol; int left, wave; uint32_t noise; float noiseval;
+  const int16_t *pcm; uint32_t len; double pos, step; int loop; uint32_t id;   /* sfx: samples, position, handle */
+} Voice;
 typedef struct { Voice v[VOICES]; int rate; } Audio;
 void audio_init(Audio *a, int rate);
 void audio_beep(Audio *a, float freq, float dur, int wave, float vol);
+/* Plays a recorded sound: speed 1 = normal, loop repeats it until audio_stop. id = the sfx handle */
+void audio_play(Audio *a, const Sound *s, float vol, float speed, int loop, uint32_t id);
+void audio_stop(Audio *a, uint32_t id);    /* stops that sfx; 0 = all of them */
 void audio_mix(Audio *a, float *out, int n);
 
 typedef struct lua_State lua_State;
@@ -47,6 +54,9 @@ typedef struct Console {
   void *user;
   void (*out)(void *user, const char *s);
   void (*beep)(void *user, float freq, float dur, int wave, float vol);
+  void (*sfx)(void *user, const Sound *s, float vol, float speed, int loop, uint32_t id);   /* recorded sounds */
+  void (*sfxstop)(void *user, uint32_t id);
+  uint32_t sfx_id;               /* last sfx handle */
   /* budget control: warnings (at most one per second) and strict mode (going over is an error) */
   void (*warn)(void *user, const char *s);
   int strict;

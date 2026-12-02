@@ -6,6 +6,7 @@ const zlib = require('zlib');
 const R64 = require('../src/index.js');
 const { encodePNG, loadImageDir } = require('./png.js');
 const { loadModelDir } = require('./models.js');
+const { loadSoundDir } = require('./sounds.js');
 const { libsFor, allLibs } = require('./libs.js');
 
 const ROOT = path.join(__dirname, '..');
@@ -15,8 +16,8 @@ function usage() {
 
 Usage:
   r64 build <game.lua> [-o output.r64] [--img folder]
-                                             Compiles the Lua program into a ROM. Includes the PNGs and
-                                             .glb models of the game/ folder (same name as the .lua)
+                                             Compiles the Lua program into a ROM. Includes the PNGs,
+                                             .glb models and .wav sounds of the game/ folder (same name as the .lua)
                                              or of --img
   r64 run <game.r64|.lua> [--frames N] [--png screenshot.png] [--press BUTTONS] [--press2 BUTTONS] [--strict] [--meters]
                           [--keys a,space] [--type "text"]
@@ -58,7 +59,8 @@ function compileFile(file, imgDir) {
   const { models, textures, warnings } = loadModelDir(imgDir || file.replace(/\.lua$/, ''), R64);
   for (const a of warnings) console.warn('WARNING: ' + a);
   const images = R64.withModelImages(loadImages(file, imgDir), models, textures);
-  return R64.compile(fs.readFileSync(file, 'utf8'), { images, models, libs: libsFor(file) });
+  const sounds = loadSoundDir(imgDir || file.replace(/\.lua$/, ''), R64);
+  return R64.compile(fs.readFileSync(file, 'utf8'), { images, models, sounds, libs: libsFor(file) });
 }
 
 function upscale(gpu, k) {
@@ -103,7 +105,8 @@ function main() {
         fs.writeFileSync(dst, bytes);
         console.log(`OK  ${dst}  "${rom.title}"  ${bytes.length} bytes, ${rom.w}x${rom.h} at ${rom.fps} fps, ${rom.colors === 'rgba' ? 'RGBA' : 'palette'} colors` +
           (rom.images.length ? `, images: ${rom.images.map(i => `${i.name} (${i.w}x${i.h})`).join(', ')}` : '') +
-          (rom.models.length ? `, models: ${rom.models.map(m => `${m.name} (${m.nt} triangles${m.frames > 1 ? `, ${m.frames} frames` : ''}${m.uv ? ', textured' : ''})`).join(', ')}` : ''));
+          (rom.models.length ? `, models: ${rom.models.map(m => `${m.name} (${m.nt} triangles${m.frames > 1 ? `, ${m.frames} frames` : ''}${m.uv ? ', textured' : ''})`).join(', ')}` : '') +
+          (rom.sounds.length ? `, sounds: ${rom.sounds.map(s => `${s.name} (${R64.soundSeconds(s).toFixed(2)} s, ${s.rate} Hz, ${s.bits} bits)`).join(', ')}` : ''));
         break;
       }
       case 'run': {

@@ -22,6 +22,9 @@ static void web_print(void *u, const char *s) {
 }
 static void web_beep(void *u, float freq, float dur, int wave, float vol) { (void)u; audio_beep(&audio, freq, dur, wave, vol); }
 
+static void web_sfx(void *u, const Sound *s, float vol, float speed, int loop, uint32_t id) { (void)u; audio_play(&audio, s, vol, speed, loop, id); }
+static void web_sfxstop(void *u, uint32_t id) { (void)u; audio_stop(&audio, id); }
+
 static void error_text(void) {
   if (con.err_line) snprintf(msg, sizeof msg, "Error at line %d: %s", con.err_line, con.errmsg);
   else snprintf(msg, sizeof msg, "Error: %s", con.errmsg);
@@ -32,6 +35,7 @@ static int ends_with(const char *s, const char *suf) { size_t a = strlen(s), b =
 /* Loads a cartridge (.r64) or a program (.lua) that the page left in the virtual file system.
  * save is the game's save file. Returns 0, or -1 on failure (message in r64w_message). */
 EMSCRIPTEN_KEEPALIVE int r64w_load(const char *path, const char *save) {
+  audio_stop(&audio, 0);   /* the samples of the playing sounds belong to the cartridge */
   if (loaded) { console_free(&con); loaded = 0; }
   if (have_cart) { cart_free(&cart); have_cart = 0; }
   msg[0] = 0; shown_error = 0;
@@ -42,7 +46,7 @@ EMSCRIPTEN_KEEPALIVE int r64w_load(const char *path, const char *save) {
   if (console_check_syntax(&cart, err, sizeof err)) { snprintf(msg, sizeof msg, "%s", err); return -1; }
   loaded = 1;
   int rc = console_init(&con, &cart, CPU_HZ, save);
-  con.out = web_print; con.beep = web_beep; con.measured_fps = 60;
+  con.out = web_print; con.beep = web_beep; con.sfx = web_sfx; con.sfxstop = web_sfxstop; con.measured_fps = 60;
   if (rc) { error_text(); console_draw_error(&con); shown_error = 1; }
   return 0;
 }

@@ -29,7 +29,7 @@ too (v4, or v3 with `--source`).
 | VRAM | **64 MB** for the cartridge images (4 bytes per pixel) and the meshes of `glMkMesh` and `glModel` (40 bytes per triangle, 64 with UV). Palette cartridges: 1 byte per pixel, 37 and 61 bytes per triangle. Going over gives "out of VRAM" |
 | Cartridge | `.r64` of up to **16 MB**: **R64 ASM** (v6, without the source code) or Lua code (v5, the web's), plus RGBA images, models, title, resolution and CRC32. v4/v3 are the same with the 64-color palette |
 | GPU | up to **640×480**, 32-bit color with alpha blending, **100,000 triangles per frame** with its own budget (the CPU does not pay per triangle). Z-buffered triangles, perspective-correct textures, fog, sprites and text (the console's 3×5 font or custom fonts from a PNG with `font`) |
-| Sound | 8 voices: square, triangle, sawtooth, sine and noise |
+| Sound | 8 voices: square, triangle, sawtooth, sine and noise, or recorded `.wav` sounds (`sfx`) |
 | Saves | `savedata` / `loaddata` in `game.sav` |
 
 **Speed:** each instruction and each console function charges its cycles (`ADD` 1, `CALL` 10, `glMesh` 20…). If a frame goes over 200,000:

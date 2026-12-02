@@ -133,6 +133,8 @@
       this.voices = 0;
       this.muted = false;
       this.noiseBuf = null;
+      this.playing = new Map();     // sfx handle -> {src, g}
+      this.buffers = new WeakMap(); // sound -> AudioBuffer
     }
     ensure() {
       if (this.ctx) return this.ctx;
@@ -184,6 +186,33 @@
       src.stop(t0 + dur + 0.02);
       this.voices++;
       src.onended = () => { this.voices--; g.disconnect(); };
+    }
+    // Recorded sound (sound.js): plays it with the given volume, speed and loop. id is the sfx handle.
+    play(snd, vol, speed, loop, id) {
+      if (this.muted) return;
+      const ctx = this.ensure();
+      if (!ctx || ctx.state !== 'running' || this.voices >= 8) return;
+      let buf = this.buffers.get(snd);
+      if (!buf) {
+        buf = ctx.createBuffer(1, snd.pcm.length, snd.rate);
+        const d = buf.getChannelData(0);
+        for (let i = 0; i < d.length; i++) d[i] = snd.pcm[i] / 32768;
+        this.buffers.set(snd, buf);
+      }
+      const src = ctx.createBufferSource(), g = ctx.createGain();
+      src.buffer = buf;
+      src.loop = loop;
+      src.playbackRate.value = speed;
+      g.gain.value = vol * 2;          // the master is 0.25 (beeps): recorded sounds play at half volume
+      src.connect(g); g.connect(this.master);
+      src.start();
+      this.voices++;
+      this.playing.set(id, { src, g });
+      src.onended = () => { this.voices--; g.disconnect(); this.playing.delete(id); };
+    }
+    // Stops the sfx with that handle (0 = all of them)
+    stop(id) {
+      for (const [k, p] of this.playing) if (!id || k === id) { try { p.src.stop(); } catch (e) { /* already ended */ } }
     }
   }
 

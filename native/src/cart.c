@@ -24,6 +24,7 @@ void cart_free(Cart *c) {
   free(c->obj);
   for (int i = 0; i < c->nimages; i++) free(c->images[i].px);
   for (int i = 0; i < c->nmodels; i++) model_free(&c->models[i]);
+  for (int i = 0; i < c->nsounds; i++) free(c->sounds[i].pcm);
   memset(c, 0, sizeof *c);
 }
 
@@ -66,7 +67,7 @@ int cart_save(const Cart *c, const char *path, char *err, size_t errlen) {
     bstr(&b, im->name); bu16(&b, (uint32_t)im->w); bu16(&b, (uint32_t)im->h); bu32(&b, (uint32_t)r.n); bput(&b, r.b, r.n);
     free(r.b);
   }
-  if (c->nmodels) {
+  if (c->nmodels || c->nsounds) {
     bu16(&b, (uint32_t)c->nmodels);
     for (int i = 0; i < c->nmodels; i++) {
       const Model *m = &c->models[i];
@@ -78,6 +79,17 @@ int cart_save(const Cart *c, const char *path, char *err, size_t errlen) {
       for (size_t k = 0; k < (size_t)m->nt * 3; k++) { if (m->nv <= 65536) bu16(&b, m->idx[k]); else bu32(&b, m->idx[k]); }
       bput(&b, m->cols, (size_t)m->nt);
       if (m->uv) for (size_t k = 0; k < (size_t)m->nt * 6; k++) bu16(&b, m->uv[k]);
+    }
+  }
+  if (c->nsounds) {
+    bu16(&b, (uint32_t)c->nsounds);
+    for (int i = 0; i < c->nsounds; i++) {
+      const Sound *s = &c->sounds[i];
+      bstr(&b, s->name); bu32(&b, (uint32_t)s->rate); bu8(&b, (uint32_t)s->bits); bu32(&b, s->n);
+      for (uint32_t k = 0; k < s->n; k++) {
+        if (s->bits == 8) bu8(&b, (uint32_t)((s->pcm[k] >> 8) + 128));
+        else bu16(&b, (uint16_t)s->pcm[k]);
+      }
     }
   }
   bu32(&b, crc32_buf(b.b, b.n, 0));
@@ -198,8 +210,31 @@ int cart_load(Cart *c, const char *path, char *err, size_t errlen) {
       }
     }
   }
+  if (r.bad) { free(d); cart_free(c); snprintf(err, errlen, "corrupt ROM (models)"); return -1; }
+  if (ver >= 3 && r.p < r.end) {
+    uint32_t n = ru16(&r);
+    size_t total = 0;
+    if (n > MAX_SOUNDS) r.bad = 1;
+    for (uint32_t i = 0; i < n && !r.bad; i++) {
+      Sound *s = &c->sounds[c->nsounds];
+      memset(s, 0, sizeof *s);
+      rstr(&r, s->name, sizeof s->name);
+      s->rate = (int)ru32(&r); s->bits = (int)ru8(&r); s->n = ru32(&r);
+      if (r.bad || !valid_name(s->name) || s->rate < SND_MIN_RATE || s->rate > SND_MAX_RATE || (s->bits != 8 && s->bits != 16) ||
+          s->n < 1 || s->n > SND_MAX_BYTES) { r.bad = 1; break; }
+      size_t nb = (size_t)s->n * (size_t)(s->bits / 8);
+      total += nb;
+      if (total > SND_MAX_BYTES || !need(&r, nb)) { r.bad = 1; break; }
+      for (int k = 0; k < c->nsounds; k++) if (!strcmp(c->sounds[k].name, s->name)) r.bad = 1;
+      if (r.bad) break;
+      s->pcm = malloc((size_t)s->n * sizeof(int16_t));
+      c->nsounds++;
+      for (uint32_t k = 0; k < s->n; k++) s->pcm[k] = s->bits == 8 ? (int16_t)(((int)ru8(&r) - 128) * 256) : (int16_t)ru16(&r);
+    }
+  }
+  if (!r.bad && r.p != r.end) r.bad = 1;   /* nothing may follow the last section */
   free(d);
-  if (r.bad) { cart_free(c); snprintf(err, errlen, "corrupt ROM (models)"); return -1; }
+  if (r.bad) { cart_free(c); snprintf(err, errlen, "corrupt ROM (sounds)"); return -1; }
   return 0;
 }
 
@@ -430,19 +465,23 @@ int cart_from_source(Cart *c, const char *src_path, const char *img_dir, char *e
   else { snprintf(dir, sizeof dir, "%s", src_path); char *dot = strrchr(dir, '.'); if (dot) *dot = 0; }
   DIR *dd = opendir(dir);
   if (!dd) return 0;
-  char *files[MAX_IMAGES + 1], *glbs[MAX_MODELS + 1]; int nf = 0, ng = 0;
+  char *files[MAX_IMAGES + 1], *glbs[MAX_MODELS + 1], *wavs[MAX_SOUNDS + 1]; int nf = 0, ng = 0, nw = 0;
   struct dirent *de;
   while ((de = readdir(dd))) {
     size_t l = strlen(de->d_name);
     if (l > 4 && !strcasecmp(de->d_name + l - 4, ".png")) {
-      if (nf >= MAX_IMAGES) { closedir(dd); for (int i = 0; i < nf; i++) free(files[i]); for (int i = 0; i < ng; i++) free(glbs[i]); snprintf(err, errlen, "too many images in %s (maximum %d)", dir, MAX_IMAGES); cart_free(c); return -1; }
+      if (nf >= MAX_IMAGES) { closedir(dd); for (int i = 0; i < nf; i++) free(files[i]); for (int i = 0; i < ng; i++) free(glbs[i]); for (int i = 0; i < nw; i++) free(wavs[i]); snprintf(err, errlen, "too many images in %s (maximum %d)", dir, MAX_IMAGES); cart_free(c); return -1; }
       files[nf++] = strdup(de->d_name);
     } else if (l > 4 && !strcasecmp(de->d_name + l - 4, ".glb")) {
-      if (ng >= MAX_MODELS) { closedir(dd); for (int i = 0; i < nf; i++) free(files[i]); for (int i = 0; i < ng; i++) free(glbs[i]); snprintf(err, errlen, "too many models in %s (maximum %d)", dir, MAX_MODELS); cart_free(c); return -1; }
+      if (ng >= MAX_MODELS) { closedir(dd); for (int i = 0; i < nf; i++) free(files[i]); for (int i = 0; i < ng; i++) free(glbs[i]); for (int i = 0; i < nw; i++) free(wavs[i]); snprintf(err, errlen, "too many models in %s (maximum %d)", dir, MAX_MODELS); cart_free(c); return -1; }
       glbs[ng++] = strdup(de->d_name);
+    } else if (l > 4 && !strcasecmp(de->d_name + l - 4, ".wav")) {
+      if (nw >= MAX_SOUNDS) { closedir(dd); for (int i = 0; i < nf; i++) free(files[i]); for (int i = 0; i < ng; i++) free(glbs[i]); for (int i = 0; i < nw; i++) free(wavs[i]); snprintf(err, errlen, "too many sounds in %s (maximum %d)", dir, MAX_SOUNDS); cart_free(c); return -1; }
+      wavs[nw++] = strdup(de->d_name);
     }
   }
   closedir(dd);
+  qsort(wavs, (size_t)nw, sizeof(char *), cmp_str);
   qsort(files, (size_t)nf, sizeof(char *), cmp_str);
   qsort(glbs, (size_t)ng, sizeof(char *), cmp_str);
   int rc = 0;
@@ -502,6 +541,28 @@ int cart_from_source(Cart *c, const char *src_path, const char *img_dir, char *e
     }
   }
   for (int i = 0; i < ng; i++) free(glbs[i]);
+  /* .wav sounds */
+  size_t snd_total = 0;
+  for (int i = 0; i < nw && !rc; i++) {
+    char path[1200]; snprintf(path, sizeof path, "%s/%s", dir, wavs[i]);
+    FILE *wf = fopen(path, "rb");
+    if (!wf) { snprintf(err, errlen, "could not open %s", path); rc = -1; break; }
+    fseek(wf, 0, SEEK_END); long wl = ftell(wf); fseek(wf, 0, SEEK_SET);
+    uint8_t *buf = malloc((size_t)wl + 1);
+    size_t got = fread(buf, 1, (size_t)wl, wf); fclose(wf);
+    Sound *s = &c->sounds[c->nsounds];
+    memset(s, 0, sizeof *s);
+    char werr[200] = "incomplete read";
+    if (got != (size_t)wl || wav_decode(buf, (size_t)wl, s, werr, sizeof werr)) { snprintf(err, errlen, "%s: %s", path, werr); free(buf); rc = -1; break; }
+    free(buf);
+    image_name(wavs[i], s->name);
+    c->nsounds++;
+    for (int j = 0; j < c->nsounds - 1; j++) if (!strcmp(c->sounds[j].name, s->name)) { snprintf(err, errlen, "two sounds are named '%s'", s->name); rc = -1; }
+    snd_total += (size_t)s->n * (size_t)(s->bits / 8);
+    if (!rc && snd_total > SND_MAX_BYTES)
+      { snprintf(err, errlen, "the sounds add up to %.1f MB; the maximum is %u MB (use mono, 22050 Hz or 8 bits to make them smaller)", snd_total / 1048576.0, SND_MAX_BYTES >> 20); rc = -1; }
+  }
+  for (int i = 0; i < nw; i++) free(wavs[i]);
   if (rc) cart_free(c);
   return rc;
 }

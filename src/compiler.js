@@ -688,8 +688,9 @@
       throw new R64.CompileError('internal compiler error: ' + e.message, 0, 0);
     }
     let images = opts.images || [];
-    const models = opts.models || [];
+    const models = opts.models || [], sounds = opts.sounds || [];
     try {
+      R64.checkSounds(sounds);
       R64.checkImages(images);
       images = images.map(im => R64.imageFor(im, colors));   // palette: quantized; rgba: kept as RGBA
       R64.checkModels(models, images);
@@ -698,6 +699,7 @@
       colors,
       images,
       models,
+      sounds,
       title: opts.title || meta.title || 'Untitled',
       author: opts.author || meta.author || '',
       fps: parseInt(meta.fps, 10) === 30 ? 30 : 60,

@@ -370,6 +370,20 @@ static void sdl_beep(void *u, float freq, float dur, int wave, float vol) {
   audio_beep(&p->audio, freq, dur, wave, vol);
   SDL_UnlockAudioDevice(p->dev);
 }
+static void sdl_sfx(void *u, const Sound *snd, float vol, float speed, int loop, uint32_t id) {
+  Plat *p = u;
+  if (!p->dev) return;
+  SDL_LockAudioDevice(p->dev);
+  audio_play(&p->audio, snd, vol, speed, loop, id);
+  SDL_UnlockAudioDevice(p->dev);
+}
+static void sdl_sfxstop(void *u, uint32_t id) {
+  Plat *p = u;
+  if (!p->dev) return;
+  SDL_LockAudioDevice(p->dev);
+  audio_stop(&p->audio, id);
+  SDL_UnlockAudioDevice(p->dev);
+}
 static void sdl_audio_cb(void *u, Uint8 *stream, int len) { Plat *p = u; audio_mix(&p->audio, (float *)stream, len / (int)sizeof(float)); }
 static int key_button(SDL_Keycode k) {
   switch (k) {
@@ -476,7 +490,7 @@ static int cmd_run(int argc, char **argv) {
   audio_init(&plat.audio, 44100);
   plat.dev = flag(argc, argv, "--no-sound") ? 0 : SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
   if (plat.dev) { plat.audio.rate = have.freq; SDL_PauseAudioDevice(plat.dev, 0); }
-  c.user = &plat; c.beep = sdl_beep;
+  c.user = &plat; c.beep = sdl_beep; c.sfx = sdl_sfx; c.sfxstop = sdl_sfxstop;
   SDL_StartTextInput();
 
   uint32_t keys = 0;
@@ -589,7 +603,7 @@ static int cmd_build(int argc, char **argv) {
     snprintf(info, sizeof info, "v%d, R64 ASM: %d functions, %d instructions, %zu bytes", cart.rgba ? 6 : 4, nf, ni, cart.objlen);
   } else snprintf(info, sizeof info, "v%d with the source code, %zu bytes", cart.rgba ? 5 : 3, cart.srclen);
   if (cart_save(&cart, outp, err, sizeof err)) { fprintf(stderr, "%s\n", err); cart_free(&cart); return 1; }
-  printf("OK  %s  \"%s\"  %dx%d at %d fps, %s, %d images, %s colors\n", outp, cart.title, cart.w, cart.h, cart.fps, info, cart.nimages,
+  printf("OK  %s  \"%s\"  %dx%d at %d fps, %s, %d images, %d sounds, %s colors\n", outp, cart.title, cart.w, cart.h, cart.fps, info, cart.nimages, cart.nsounds,
          cart.rgba ? "RGBA" : "palette");
   FILE *rf = fopen(outp, "rb");
   if (rf) {
