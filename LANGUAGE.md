@@ -32,7 +32,6 @@ If a key appears more than once, the first one wins.
 | `author` | text | empty | Author |
 | `res` | `WIDTHxHEIGHT`, from 64×64 to 640×480 | `640x480` | Screen resolution. A lower resolution draws fewer pixels and runs better on slow devices |
 | `fps` | `30` or `60` | `60` | Frequency of `update`. Any other value is taken as 60 |
-| `colors` | `rgba` or `palette` | `rgba` | How colors are written: `0xRRGGBBAA` (`rgba`) or the old 64-color palette (`palette`, see section 7) |
 
 If the resolution is invalid or out of range, the cartridge does not compile.
 
@@ -298,27 +297,12 @@ There are more complete examples in [`examples/`](examples/).
 
 ## 7. Compatibility
 
-### Palette cartridges (before color v2)
+### Old cartridges
 
-Up to version 0.2, colors were indices of a fixed 64-color palette (4 levels per channel:
-`index = r*16 + g*4 + b`, with `r`, `g` and `b` from 0 to 3). Cartridges built back then (versions 2, 3 and 4)
-keep running exactly as before: the cartridge version tells the console which kind of color it uses.
-
-An old source that still uses indices (`cls(2)`, `rgb(3, 2, 0)`, constants compared as numbers) keeps working
-if it starts with:
-
-```lua
--- colors: palette
-```
-
-In that mode everything is as it was: colors are indices 0-63, `rgb(r, g, b)` takes channels from 0 to 3,
-`pget` returns the nearest index, images are converted to the palette when the cartridge is built (alpha below
-128 becomes transparent, the rest opaque), there is no `TRANSPARENT` constant and the cartridge is built as
-version 3 (source) or 4 (R64 ASM).
-
-To move such a game to the new colors, remove that line and change every number that is a color: the named
-constants (`RED`, `WHITE`…) already work, `rgb(r, g, b)` becomes `rgb(r * 85, g * 85, b * 85)` and a raw
-index `i` becomes `rgb((i // 16) * 85, (i // 4 % 4) * 85, (i % 4) * 85)`.
+Cartridges from before color v2 (versions 2, 3 and 4, with the 64-color palette) no longer run: rebuild them
+from their `.lua`. To move such a source to the new colors, change every number that is a color: the named
+constants (`RED`, `WHITE`…) already work, `rgb(r, g, b)` with channels 0-3 becomes `rgb(r * 85, g * 85, b * 85)`
+and a raw index `i` becomes `rgb((i // 16) * 85, (i // 4 % 4) * 85, (i % 4) * 85)`.
 
 ### Spanish names
 

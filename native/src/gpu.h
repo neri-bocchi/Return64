@@ -9,14 +9,14 @@ enum { PRIM_CUBE, PRIM_PLANE, PRIM_PYRAMID, PRIM_SPHERE, PRIM_CYL, PRIM_COUNT };
 #define GPU_BANDS 32
 
 /* px: pixels (see r64n.h), 0 = transparent. idx: the same image as palette indices (TRANSPARENT = 255) when every
- * pixel is an opaque palette color or transparent (palette cartridges, .glb atlases...), else NULL: textured
+ * pixel is an opaque palette color or transparent (.glb atlases, images drawn with the 64 base colors...), else NULL: textured
  * triangles and billboards of those images take the fast path (light and fog of 64 colors per triangle) */
 typedef struct { int w, h, cw, ch; const uint32_t *px; const uint8_t *idx; } GpuImage;
 typedef struct { float *t, *uv; int n; } Mesh;     /* n triangles: t 9 floats and uv 6 floats per triangle */
 
 struct Gpu;
 /* Colors: every color the GPU receives is a pixel (R | G << 8 | B << 16 | A << 24, see r64n.h); the console
- * converts the cartridge's colors (palette indices or 0xRRGGBBAA). Alpha 0 draws nothing, 255 replaces and
+ * converts the cartridge's 0xRRGGBBAA colors. Alpha 0 draws nothing, 255 replaces and
  * anything else blends: t = s*a + d*(255 - a) + 128, out = (t + (t >> 8)) >> 8 per channel.
  *
  * Hardware renderer (OpenGL ES, see glr.c). If attached, 3D goes to the real GPU and 2D is still drawn
@@ -37,7 +37,6 @@ typedef struct Gpu {
   uint32_t *fb;
   float *zb;
   uint32_t pal32[64];             /* the 64-color palette as pixels */
-  int rgba;                        /* the cartridge uses RGBA colors (the GPU only uses it to skip blending setup) */
   float m[12], mstack[32][12]; int msp;
   float ambient; int lighting, culling;
   float lx, ly, lz;

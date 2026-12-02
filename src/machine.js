@@ -126,7 +126,6 @@
         text: (s, x, y, c, k) => g.text(Lua.tostring(s), x, y, c, k),
         font: (im, cw, ch, first, gap, mono) => { g.setFont(im, cw, ch, first, gap, Lua.truthy(mono)); },
         rgb: (r, gg, b, a) => {
-          if (!g.rgba) return ((Math.max(0, Math.min(3, num(r, 0) | 0)) << 4) | (Math.max(0, Math.min(3, num(gg, 0) | 0)) << 2) | Math.max(0, Math.min(3, num(b, 0) | 0)));
           const ch = (v, d) => Math.max(0, Math.min(255, Math.floor(num(v, d))));
           return ch(r, 0) * 16777216 + ch(gg, 0) * 65536 + ch(b, 0) * 256 + ch(a, 255);
         },
@@ -238,9 +237,6 @@
         if (this.canvas) this.attachCanvas(this.canvas);
         if (this.onResize) this.onResize(w, h);
       }
-      // color mode of the cartridge: 'rgba' (versions 5-6) or 'palette' (2-4)
-      const rgba = rom.colors === 'rgba';
-      this.gpu.setMode(rgba);
       this.gpu.setImages(rom.images || []);
       this.gpu.models = rom.models || [];
       this.sounds = rom.sounds || [];
@@ -278,8 +274,7 @@
       // Backward compatibility: Spanish global names from v0.2 (do not use in new code).
       // Old name -> the very same console function (see R64.API_ALIASES).
       for (const [old, name] of Object.entries(R64.API_ALIASES || {})) G.set(old, G.get(name));
-      const K = R64.constantsFor(rgba ? 'rgba' : 'palette');
-      for (const k of Object.keys(K)) G.set(k, K[k]);
+      for (const k of Object.keys(R64.CONSTANTS)) G.set(k, R64.CONSTANTS[k]);
       G.set('SW', w);
       G.set('SH', h);
       this.fnInit = this.fnUpdate = this.fnDraw = undefined;

@@ -56,7 +56,7 @@ $(WEB_OUT)/r64n.js: $(WEB_SRC) $(HDR) $(LUA_SRC)
 	  -sEXPORTED_FUNCTIONS=$(WEB_EXPORTS) \
 	  -sEXPORTED_RUNTIME_METHODS=FS,HEAPU8,HEAPU32,HEAPF32,UTF8ToString,stringToNewUTF8 -sENVIRONMENT=web
 
-# the examples as v4 cartridges (R64 ASM) for the page
+# the examples as v6 cartridges (R64 ASM) for the page
 cartridges-web: r64n-headless
 	@mkdir -p $(WEB_OUT)/cartridges
 	@for f in ../examples/*.lua; do ./r64n-headless build $$f -o $(WEB_OUT)/cartridges/`basename $$f .lua`.r64 > /dev/null || exit 1; done

@@ -90,8 +90,7 @@ function encodePNG(w, h, rgba) {
     chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
 }
 
-// Reads all the PNGs of a folder as cartridge images {name, w, h, rgba}: R64.compile keeps them as RGBA
-// (RGBA cartridges) or converts them to the 64-color palette ("-- colors: palette")
+// Reads all the PNGs of a folder as cartridge images {name, w, h, rgba}
 function loadImageDir(dir, R64) {
   const fs = require('fs'), path = require('path');
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return [];

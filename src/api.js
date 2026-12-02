@@ -1,4 +1,4 @@
-// Return64 - shared definitions: console API, constants, palette and errors.
+// Return64 - shared definitions: console API, constants, colors and errors.
 (function () {
   const R64 = globalThis.R64 || (globalThis.R64 = {});
 
@@ -22,7 +22,7 @@
     // 2D graphics
     ['cls', '([c])', 'Clears the screen and the z-buffer', '2d'],
     ['pset', '(x, y, c)', 'Draws a pixel', '2d'],
-    ['pget', '(x, y)', 'Color of a pixel as 0xRRGGBBFF (palette cartridges: approximate palette index)', '2d'],
+    ['pget', '(x, y)', 'Color of a pixel as 0xRRGGBBFF', '2d'],
     ['line', '(x1, y1, x2, y2, c)', 'Line', '2d'],
     ['rect', '(x, y, w, h, c)', 'Rectangle (outline)', '2d'],
     ['rectf', '(x, y, w, h, c)', 'Filled rectangle', '2d'],
@@ -31,7 +31,7 @@
     ['tri', '(x1, y1, x2, y2, x3, y3, c)', 'Filled 2D triangle', '2d'],
     ['text', '(s, x, y, [c], [scale])', 'Draws text (3x5 font; scale 2 by default at 640x480). Returns the width. With a custom font and no color it uses the colors of the image', '2d'],
     ['font', '(img, width, height, [first], [spacing], [fixed])', 'Uses an image as the font: a grid of width x height letters starting at character first (32 = space). font() goes back to the console font', '2d'],
-    ['rgb', '(r, g, b, [a])', 'Color 0xRRGGBBAA from 0-255 components (a = 255 by default). Palette cartridges: palette index from 0-3 components', '2d'],
+    ['rgb', '(r, g, b, [a])', 'Color 0xRRGGBBAA from 0-255 components (a = 255 by default)', '2d'],
     ['sprdef', '(id, width, data, palette)', 'Defines a sprite: each character 0-9/a-f picks a color (0xRRGGBBAA, alpha allowed) from the palette table ("0" = the first one), "." is transparent', '2d'],
     ['spr', '(id, x, y, [scale], [flip])', 'Draws a sprite', '2d'],
     // PNG images
@@ -67,7 +67,7 @@
     ['glTri', '(x1,y1,z1, x2,y2,z2, x3,y3,z3, c)', '3D triangle', '3d'],
     ['glLine', '(x1,y1,z1, x2,y2,z2, c)', '3D line', '3d'],
     ['glSpr', '(id, x, y, z, size)', 'Billboard sprite in 3D', '3d'],
-    ['glMkMesh', '(data, [uv])', 'Creates a mesh from {x1,y1,z1, x2,y2,z2, x3,y3,z3, c, ...}; optional uv: {u1,v1, u2,v2, u3,v3, ...} per triangle. Up to 20000 triangles per mesh and 512 meshes; uses VRAM (40 bytes per triangle, 64 with UV, out of 64 MB; 37/61 in palette cartridges). Returns its id', '3d'],
+    ['glMkMesh', '(data, [uv])', 'Creates a mesh from {x1,y1,z1, x2,y2,z2, x3,y3,z3, c, ...}; optional uv: {u1,v1, u2,v2, u3,v3, ...} per triangle. Up to 20000 triangles per mesh and 512 meshes; uses VRAM (40 bytes per triangle, 64 with UV, out of 64 MB). Returns its id', '3d'],
     ['glMesh', '(id, [c])', 'Draws a mesh (glModel meshes with a texture use it on their own)', '3d'],
     ['glModel', '(name, [{height=, scale=, rotate=}])', 'Builds the mesh of a .glb model in the cartridge (game/name.glb), standing on y = 0 and centered; height in meters or scale, rotate in degrees. If it is animated it returns a list with one id per frame (16); otherwise, the id for glMesh', '3d'],
     ['glProject', '(x, y, z)', 'Projects to the screen: returns sx, sy, z (or nil if it is behind)', '3d'],
@@ -103,28 +103,20 @@
     os: ['clock', 'time'],
   };
 
-  // Global constants (SW and SH depend on the cartridge resolution)
-  R64.CONSTANTS = {
-    LEFT: 0, RIGHT: 1, UP: 2, DOWN: 3, BTN_A: 4, BTN_B: 5, BTN_X: 6, BTN_Y: 7, START: 8,
-    BLACK: 0, DBLUE: 2, BLUE: 3, DGREEN: 8, TEAL: 10, SKY: 27, GREEN: 12, LIME: 44,
-    CYAN: 15, DRED: 32, PURPLE: 34, BROWN: 36, GRAY: 21, LGRAY: 42, RED: 48,
-    MAGENTA: 51, ORANGE: 56, PINK: 58, YELLOW: 60, CREAM: 62, WHITE: 63,
-  };
-
-  // Colors of RGBA cartridges (version 5/6): 0xRRGGBBAA, same RGB as the palette constants, plus TRANSPARENT.
-  // Palette cartridges (version 2-4, or a source with "-- colors: palette") keep the indices above.
-  R64.COLOR_CONSTANTS_RGBA = {
+  // Colors: 0xRRGGBBAA. Alpha 0 is invisible (TRANSPARENT), 255 is solid.
+  R64.COLORS = {
     BLACK: 0x000000FF, DBLUE: 0x0000AAFF, BLUE: 0x0000FFFF, DGREEN: 0x00AA00FF, TEAL: 0x00AAAAFF, GREEN: 0x00FF00FF,
     CYAN: 0x00FFFFFF, GRAY: 0x555555FF, SKY: 0x55AAFFFF, DRED: 0xAA0000FF, PURPLE: 0xAA00AAFF, BROWN: 0xAA5500FF,
     LGRAY: 0xAAAAAAFF, LIME: 0xAAFF00FF, RED: 0xFF0000FF, MAGENTA: 0xFF00FFFF, ORANGE: 0xFFAA00FF, PINK: 0xFFAAAAFF,
     YELLOW: 0xFFFF00FF, CREAM: 0xFFFFAAFF, WHITE: 0xFFFFFFFF, TRANSPARENT: 0x00000000,
   };
-  // Global constants of a cartridge in the given color mode ('palette' or 'rgba')
-  R64.constantsFor = function (colors) {
-    return colors === 'rgba' ? Object.assign({}, R64.CONSTANTS, R64.COLOR_CONSTANTS_RGBA) : R64.CONSTANTS;
-  };
+  // Global constants (SW and SH depend on the cartridge resolution)
+  R64.CONSTANTS = Object.assign({
+    LEFT: 0, RIGHT: 1, UP: 2, DOWN: 3, BTN_A: 4, BTN_B: 5, BTN_X: 6, BTN_Y: 7, START: 8,
+  }, R64.COLORS);
 
-  // Palette: 64 colors = 4 levels per channel (index = r*16 + g*4 + b)
+  // The 64-color palette (4 levels per channel, index = r*16 + g*4 + b): the flat colors of .glb models
+  // and the default colors of the console's own overlays
   R64.makePalette = function () {
     const rgb = new Uint8Array(64 * 3);
     for (let i = 0; i < 64; i++) {

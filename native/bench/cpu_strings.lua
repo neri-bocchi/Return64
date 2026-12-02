@@ -1,5 +1,4 @@
 -- title: Bench: CPU strings
--- colors: palette
 -- For r64n bench: the CPU at its limit building strings (concatenation, string.format, sub, find).
 local last = ""
 function update()
@@ -8,4 +7,4 @@ function update()
     if t:find("99", 1, true) then last = t:sub(1, 12) end
   end
 end
-function draw() cls(1) text("CPU: STRINGS " .. last, 8, 8, 63) end
+function draw() cls(DBLUE) text("CPU: STRINGS " .. last, 8, 8, WHITE) end

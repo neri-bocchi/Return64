@@ -3,10 +3,8 @@
 // a 1/z z-buffer and clipping only against the near plane.
 //
 // Colors: the framebuffer and the images are Int32Array in canvas byte order (R, G, B, A in memory,
-// i.e. 0xAABBGGRR as a little-endian int32: kept signed so V8 works with small integers). Two cartridge color modes (see api.js and rom.js):
-//  - palette (cartridge versions 2-4): colors are palette indices 0-63
-//  - rgba (versions 5-6): colors are 0xRRGGBBAA with full alpha blending
-// Every pixel with source alpha 0 is skipped, 255 replaces, anything else blends with
+// i.e. 0xAABBGGRR as a little-endian int32: kept signed so V8 works with small integers). The colors of the API
+// are 0xRRGGBBAA with full alpha blending. Every pixel with source alpha 0 is skipped, 255 replaces, anything else blends with
 //   t = s*a + d*(255-a) + 128;  out = (t + (t >> 8)) >> 8   per channel (must match the native version).
 // A translucent primitive blends each pixel at most once per call.
 (function () {
@@ -17,14 +15,14 @@
   const MAX_MESHES = 512;
   const MAX_MESH_TRIS = 20000;
   const VRAM_LIMIT = 64 * 1024 * 1024;   // cartridge images + meshes (same as the native version)
-  // VRAM per mesh triangle: palette cartridges 37 bytes (61 with UV), RGBA cartridges 40 (64 with UV)
-  const meshBytes = (n, uv, rgba) => n * ((rgba ? 40 : 37) + (uv ? 24 : 0));
+  // VRAM per mesh triangle: 40 bytes (64 with UV)
+  const meshBytes = (n, uv) => n * (40 + (uv ? 24 : 0));
   const MSTACK = 32;
   const TEX_TABLE = 80;   // maximum colors of an image for the indexed texture path
 
   function num(v, d) { return typeof v === 'number' && v === v ? v : d; }
 
-  // Image/sprite {px} -> also solid (only alpha 0 or 255) and, with few colors (always with palette images),
+  // Image/sprite {px} -> also solid (only alpha 0 or 255) and, with few colors,
   // idx/pal: indices into its own color list, so textures and billboards light and fog a small table
   // per triangle instead of every texel.
   function indexImage(o) {
@@ -188,26 +186,23 @@
       // per-triangle cache of lit/fogged texels: key = texel, valid while gen matches
       this.tcK = new Int32Array(256); this.tcV = new Int32Array(256); this.tcG = new Uint32Array(256); this.tcGen = 0;
       this.texTbl = new Int32Array(TEX_TABLE);   // colors of an indexed texture, lit and fogged for the current triangle
-      this.rgba = false;   // color mode: false = palette (default), true = 0xRRGGBBAA
       this.tex = null;
       this.setImages([]);
       this.reset();
     }
 
     pack(r, g, b) { return 0xff000000 | (b << 16) | (g << 8) | r; }
-    // Color of the API -> framebuffer format (with alpha). d: palette index used when c is not a number
-    // (in RGBA mode, the same color with alpha 255)
+    // Color of the API (0xRRGGBBAA) -> framebuffer format (with alpha). d: palette index of the solid color
+    // used when c is not a number
     col(c, d) {
       if (typeof c !== 'number' || c !== c) return this.pal32[d || 0];
-      return this.rgba ? rgbaToFB(c) : this.pal32[(c | 0) & 63];
+      return rgbaToFB(c);
     }
-    // Color value of the API for palette index i in the current mode (console overlays: errors, meters)
+    // Color value of the API for palette index i (console overlays: errors, meters)
     pcol(i) {
-      if (!this.rgba) return i;
       const p = this.palRGB;
       return p[i * 3] * 16777216 + p[i * 3 + 1] * 65536 + p[i * 3 + 2] * 256 + 255;
     }
-    setMode(rgba) { this.rgba = !!rgba; }
     // Next generation of the texel cache (call once per triangle / billboard that shades texels)
     nextGen() {
       if (++this.tcGen >= 0x40000000) { this.tcG.fill(0); this.tcGen = 1; }
@@ -233,7 +228,7 @@
 
     // ======================= 2D =======================
     // cls: only the RGB of the color (the screen is always opaque)
-    cls(c) { this.fb.fill(this.rgba ? this.col(c) | 0xFF000000 : this.col(c)); this.zb.fill(0); this.tris = 0; }
+    cls(c) { this.fb.fill(this.col(c) | 0xFF000000); this.zb.fill(0); this.tris = 0; }
 
     // one pixel of color col (framebuffer format) at index i, with blending
     plot(i, col) {
@@ -252,8 +247,7 @@
       if (x < 0 || y < 0 || x >= this.w || y >= this.h) return 0;
       const v = this.fb[y * this.w + x];
       const r = v & 255, g = (v >> 8) & 255, b = (v >> 16) & 255;
-      if (this.rgba) return r * 16777216 + g * 65536 + b * 256 + 255;
-      return (Math.round(r / 85) << 4) | (Math.round(g / 85) << 2) | Math.round(b / 85);
+      return r * 16777216 + g * 65536 + b * 256 + 255;
     }
 
     hspan(x0, x1, y, col) {
@@ -485,25 +479,19 @@
       this.blitRegion(s, 0, 0, s.w, s.h, x, y, s.w * sc, s.h * sc, flip);
     }
 
-    // Cartridge images: {name, w, h, px} with palette indices (255 = transparent) or {name, w, h, rgba} (bytes).
-    // VRAM: 1 byte per pixel in palette cartridges, 4 in RGBA cartridges (call setMode first).
+    // Cartridge images: {name, w, h, rgba} (bytes). VRAM: 4 bytes per pixel.
     setImages(list) {
       this.fontSel = null;
       this.images = [];
       this.imageByName = new Map();
       let total = 0;
-      for (const im of list || []) total += im.w * im.h * (this.rgba ? 4 : 1);
+      for (const im of list || []) total += im.w * im.h * 4;
       if (total > VRAM_LIMIT) throw new Error(`the images do not fit in VRAM (${(total / 1048576).toFixed(1)} of 64 MB)`);
       this.imageVram = this.vramUsed = total;
       for (const im of list || []) {
         const n = im.w * im.h, px = new Int32Array(n);
-        if (im.rgba) {
-          const b = im.rgba;
-          for (let i = 0, j = 0; i < n; i++, j += 4) if (b[j + 3]) px[i] = b[j] | (b[j + 1] << 8) | (b[j + 2] << 16) | (b[j + 3] << 24);
-        } else {
-          const src = im.px, pal = this.pal32;
-          for (let i = 0; i < n; i++) if (src[i] !== 255) px[i] = pal[src[i] & 63];
-        }
+        const b = im.rgba;
+        for (let i = 0, j = 0; i < n; i++, j += 4) if (b[j + 3]) px[i] = b[j] | (b[j + 1] << 8) | (b[j + 2] << 16) | (b[j + 3] << 24);
         const o = indexImage({ name: im.name, w: im.w, h: im.h, px, cw: im.w, ch: im.h });
         this.images.push(o);
         this.imageByName.set(im.name, o);
@@ -626,13 +614,8 @@
       this.fogOn = true;
       this.fogNear = num(near, 10);
       this.fogFar = Math.max(this.fogNear + 0.001, num(far, 40));
-      if (this.rgba) {
-        const v = Math.floor(c) >>> 0;
-        this.fogR = v >>> 24; this.fogG = (v >>> 16) & 255; this.fogB = (v >>> 8) & 255;
-        return;
-      }
-      const p = this.palRGB, i = ((c | 0) & 63) * 3;
-      this.fogR = p[i]; this.fogG = p[i + 1]; this.fogB = p[i + 2];
+      const v = Math.floor(c) >>> 0;
+      this.fogR = v >>> 24; this.fogG = (v >>> 16) & 255; this.fogB = (v >>> 8) & 255;
     }
 
     // ---- model matrix (3x4 affine, row-major) ----
@@ -717,7 +700,7 @@
       const n = data.length / 10;
       if (n > MAX_MESH_TRIS) throw new Error('glMkMesh: too many triangles (max ' + MAX_MESH_TRIS + ')');
       if (this.meshes.length >= MAX_MESHES) throw new Error('glMkMesh: too many meshes (max ' + MAX_MESHES + ')');
-      const bytes = meshBytes(n, !!uvdata, this.rgba);
+      const bytes = meshBytes(n, !!uvdata);
       if (this.vramUsed + bytes > VRAM_LIMIT) throw new Error(`glMkMesh: out of VRAM (${(this.vramUsed / 1048576).toFixed(1)} of 64 MB used, the mesh needs ${(bytes / 1048576).toFixed(1)} MB)`);
       const t = new Float32Array(n * 9), cols = new Int32Array(n);
       for (let i = 0; i < n; i++) {
@@ -749,12 +732,12 @@
       const m = (this.models || []).find(x => x.name === name);
       if (!m) throw new Error(`no such model: '${name}'` + (this.models && this.models.length ? ' (available: ' + this.models.map(x => x.name).join(', ') + ')' : ' (this cartridge has no models)'));
       if (this.meshes.length + m.frames > MAX_MESHES) throw new Error('glModel: too many meshes (max ' + MAX_MESHES + ')');
-      const bytes = meshBytes(m.nt, !!m.uv, this.rgba) * m.frames;
+      const bytes = meshBytes(m.nt, !!m.uv) * m.frames;
       if (this.vramUsed + bytes > VRAM_LIMIT) throw new Error(`glModel: out of VRAM (${(this.vramUsed / 1048576).toFixed(1)} of 64 MB used, the model needs ${(bytes / 1048576).toFixed(1)} MB)`);
       const img = m.image ? this.images.findIndex(im => im.name === m.image) + 1 : 0;
       const ids = [], conv = new Map();
       for (const fr of R64.buildModel(m, op)) {
-        // per-triangle palette colors of the model -> framebuffer format (the same in both modes)
+        // per-triangle palette colors of the model -> framebuffer format
         let cols = conv.get(fr.cols);
         if (!cols) { cols = Int32Array.from(fr.cols, i => this.pal32[i & 63]); conv.set(fr.cols, cols); }
         this.meshes.push({ t: fr.t, cols, uv: fr.uv, img: img || 0 });

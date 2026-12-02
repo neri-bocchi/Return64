@@ -1,5 +1,4 @@
 -- title: Bench: CPU tables
--- colors: palette
 -- For r64n bench: the CPU at its limit creating tables and reading fields. It generates a lot of garbage, so
 -- it also measures Lua's garbage collector.
 local pool = {}
@@ -13,4 +12,4 @@ function update()
   local s = 0
   for i = 1, #pool do s = s + pool[i].z end
 end
-function draw() cls(1) text("CPU: TABLES AND MEMORY", 8, 8, 63) end
+function draw() cls(DBLUE) text("CPU: TABLES AND MEMORY", 8, 8, WHITE) end

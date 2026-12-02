@@ -1,5 +1,4 @@
 -- title: Bench: CPU calls
--- colors: palette
 -- For r64n bench: the CPU at its limit with function calls, closures and methods (metatables).
 local Vec = {}
 Vec.__index = Vec
@@ -16,4 +15,4 @@ function update()
   end
   if s > 1e9 then s = 0 end
 end
-function draw() cls(1) text("CPU: CALLS", 8, 8, 63) end
+function draw() cls(DBLUE) text("CPU: CALLS", 8, 8, WHITE) end

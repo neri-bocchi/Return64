@@ -1,48 +1,31 @@
 // Return64 - .r64 cartridge format (binary, little-endian)
 //
 //  magic   "R64" 0x1A
-//  u8      format version: 2, 3 (Lua source) or 4 (R64 ASM) = palette colors;
-//          5 (Lua source) or 6 (R64 ASM) = RGBA colors 0xRRGGBBAA
+//  u8      format version: 5 (Lua source) or 6 (R64 ASM). Colors are 0xRRGGBBAA.
+//          Versions 2-4 (64-color palette) are no longer supported.
 //  u8      fps (30 / 60)
 //  u16     screen width, u16 screen height
 //  str     title, str author          (str = u16 length + UTF-8 bytes)
-//  lstr    program: v2/v3 Lua code (lstr = u32 length + UTF-8 bytes);
-//          v4/v6 R64 ASM for the R64 CPU, without the source code (run by r64vm.js, see native/CPU.md)
-//  u16     #images  { str name, u16 width, u16 height, u32 #bytes, RLE }   (since version 3)
+//  lstr    program: v5 Lua code (lstr = u32 length + UTF-8 bytes);
+//          v6 R64 ASM for the R64 CPU, without the source code (run by r64vm.js, see native/CPU.md)
+//  u16     #images  { str name, u16 width, u16 height, u32 #bytes, RLE32 }
 //  [u16    #models { ... }]   3D models converted from .glb, only if there are models or sounds (see model.js)
 //  [u16    #sounds { ... }]   recorded sounds (.wav), only if there are any (see sound.js)
 //  u32     CRC32 of everything above
 //
-// Images of v3/v4 are stored as palette indices (0-63, 255 = transparent) compressed with RLE:
-// pairs (repetitions 1-255, value). Images of v5/v6 are RGBA with RLE32: runs of 5 bytes
-// (repetitions 1-255, R, G, B, A); fully transparent pixels are 0,0,0,0.
-//
-// The color mode comes from the version: a source is RGBA unless it has the line "-- colors: palette"
-// (see compiler.js). In memory, a ROM object has colors: 'palette' | 'rgba' and its images are
-// {name, w, h, px: palette indices} or {name, w, h, rgba: bytes} respectively.
+// Images are RGBA with RLE32: runs of 5 bytes (repetitions 1-255, R, G, B, A); fully transparent
+// pixels are 0,0,0,0. In memory an image is {name, w, h, rgba: bytes}.
 //
 // The program is stored as Lua source (like PICO-8 cartridges) and the console compiles it
 // when loading. That way a ROM can never contain arbitrary JavaScript code.
 (function () {
   const R64 = globalThis.R64 || (globalThis.R64 = {});
   const MAGIC = [0x52, 0x36, 0x34, 0x1a];
-  const FORMAT = 3;              // Lua source, palette colors
-  const FORMAT_RGBA = 5;         // Lua source, RGBA colors
+  const FORMAT = 5;              // Lua source (6 = R64 ASM, written by the native console)
   R64.ROM_MAX_BYTES = 16 * 1024 * 1024;
   R64.IMG_MAX = 64;                 // images per cartridge
   R64.IMG_MAX_SIDE = 1024;          // maximum side of an image
   R64.IMG_MAX_PIXELS = 4 * 1024 * 1024;
-  R64.TRANSPARENT = 255;
-
-  // Converts RGBA to indices of the 64-color palette (alpha < 128 = transparent)
-  R64.quantizeRGBA = function (w, h, rgba) {
-    const px = new Uint8Array(w * h);
-    for (let i = 0, j = 0; i < px.length; i++, j += 4) {
-      if (rgba[j + 3] < 128) { px[i] = 255; continue; }
-      px[i] = (Math.round(rgba[j] / 85) << 4) | (Math.round(rgba[j + 1] / 85) << 2) | Math.round(rgba[j + 2] / 85);
-    }
-    return px;
-  };
 
   // Image name from a file name: "My Hero.png" -> "my_hero"
   R64.imageName = function (file) {
@@ -51,7 +34,7 @@
     return (n || 'image').slice(0, 32);
   };
 
-  // Palette indices -> RGBA bytes (255 = transparent -> 0,0,0,0)
+  // Palette indices -> RGBA bytes (255 = transparent -> 0,0,0,0): the texture atlases of .glb models
   R64.paletteToRGBA = function (px) {
     const pal = R64.makePalette(), out = new Uint8Array(px.length * 4);
     for (let i = 0, j = 0; i < px.length; i++, j += 4) {
@@ -62,21 +45,17 @@
     }
     return out;
   };
-  // An image (palette or RGBA) in the form a cartridge of the given color mode stores:
-  // palette -> {px} quantized like always; rgba -> {rgba} with fully transparent pixels as 0,0,0,0
-  R64.imageFor = function (im, colors) {
-    if (colors === 'rgba') {
-      if (!im.rgba) return { name: im.name, w: im.w, h: im.h, rgba: R64.paletteToRGBA(im.px) };
-      const b = im.rgba;
-      let clean = b instanceof Uint8Array;
-      for (let j = 3; clean && j < b.length; j += 4) if (b[j] === 0 && (b[j - 1] | b[j - 2] | b[j - 3])) clean = false;
-      if (clean) return im;
-      const out = Uint8Array.from(b);
-      for (let j = 3; j < out.length; j += 4) if (out[j] === 0) out[j - 1] = out[j - 2] = out[j - 3] = 0;
-      return { name: im.name, w: im.w, h: im.h, rgba: out };
-    }
-    if (im.rgba) return { name: im.name, w: im.w, h: im.h, px: R64.quantizeRGBA(im.w, im.h, im.rgba) };
-    return im;
+  // An image in the form a cartridge stores it: {rgba} with fully transparent pixels as 0,0,0,0
+  // ({px} palette images, the .glb atlases, are converted)
+  R64.imageFor = function (im) {
+    if (!im.rgba) return { name: im.name, w: im.w, h: im.h, rgba: R64.paletteToRGBA(im.px) };
+    const b = im.rgba;
+    let clean = b instanceof Uint8Array;
+    for (let j = 3; clean && j < b.length; j += 4) if (b[j] === 0 && (b[j - 1] | b[j - 2] | b[j - 3])) clean = false;
+    if (clean) return im;
+    const out = Uint8Array.from(b);
+    for (let j = 3; j < out.length; j += 4) if (out[j] === 0) out[j - 1] = out[j - 2] = out[j - 3] = 0;
+    return { name: im.name, w: im.w, h: im.h, rgba: out };
   };
 
   R64.checkImage = function (im) {
@@ -153,7 +132,7 @@
     if (o !== total) throw new Error('corrupt image in the ROM');
     return px;
   }
-  // To store images as text (IDE): palette images as {rle} (the format saved by every version), RGBA ones as {rle32}
+  // To store images as text (IDE): RGBA images as {rle32}; palette images (.glb atlases) as {rle}
   R64.imageToJSON = function (im) {
     if (im.rgba) return { name: im.name, w: im.w, h: im.h, rle32: R64.romToBase64(rle32Encode(im.rgba)) };
     return { name: im.name, w: im.w, h: im.h, rle: R64.romToBase64(rleEncode(im.px)) };
@@ -220,9 +199,8 @@
 
   R64.encodeROM = function (rom) {
     const w = new Writer();
-    const colors = rom.colors === 'rgba' ? 'rgba' : 'palette';
     MAGIC.forEach(b => w.u8(b));
-    w.u8(colors === 'rgba' ? FORMAT_RGBA : FORMAT);
+    w.u8(FORMAT);
     w.u8(rom.fps || 60);
     w.u16(rom.w || R64.SCREEN_W);
     w.u16(rom.h || R64.SCREEN_H);
@@ -233,8 +211,8 @@
     R64.checkImages(imgs);
     w.u16(imgs.length);
     for (const im0 of imgs) {
-      const im = R64.imageFor(im0, colors);
-      const data = colors === 'rgba' ? rle32Encode(im.rgba) : rleEncode(im.px);
+      const im = R64.imageFor(im0);
+      const data = rle32Encode(im.rgba);
       w.str(im.name); w.u16(im.w); w.u16(im.h); w.u32(data.length); w.bytes(data);
     }
     const models = rom.models || [], sounds = rom.sounds || [];
@@ -255,8 +233,9 @@
     r.n = 4;
     const fmt = r.u8();
     if (fmt === 1) throw new Error('this ROM is from the previous version of Return64 (R64Script): rebuild it from its source code');
-    if (fmt < 2 || fmt > 6) throw new Error('unsupported ROM version: ' + fmt);
-    const colors = fmt >= 5 ? 'rgba' : 'palette', asm = fmt === 4 || fmt === 6;
+    if (fmt >= 2 && fmt <= 4) throw new Error(`old ROM version ${fmt} (palette colors): it is no longer supported; rebuild it from its .lua`);
+    if (fmt !== 5 && fmt !== 6) throw new Error('unsupported ROM version: ' + fmt);
+    const asm = fmt === 6;
     const fps = r.u8(), w = r.u16(), h = r.u16();
     const title = r.str(), author = r.str();
     let src = null, r64 = null;
@@ -267,28 +246,22 @@
     } else src = r.lstr();
     if (w < 64 || h < 64 || w > R64.MAX_W || h > R64.MAX_H) throw new Error(`invalid resolution in the ROM: ${w}x${h}`);
     const images = [];
-    if (fmt >= 3) {
-      const n = r.u16();
-      if (n > R64.IMG_MAX) throw new Error('corrupt ROM (too many images)');
-      for (let i = 0; i < n; i++) {
-        const name = r.str(), iw = r.u16(), ih = r.u16(), len = r.u32();
-        r.check(len);
-        if (iw < 1 || ih < 1 || iw > R64.IMG_MAX_SIDE || ih > R64.IMG_MAX_SIDE) throw new Error('corrupt ROM (invalid image)');
-        const data = r.b.subarray(r.n, r.n + len);
-        images.push(colors === 'rgba' ? { name, w: iw, h: ih, rgba: rle32Decode(data, iw * ih) } : { name, w: iw, h: ih, px: rleDecode(data, iw * ih) });
-        r.n += len;
-      }
-      R64.checkImages(images);
+    const n = r.u16();
+    if (n > R64.IMG_MAX) throw new Error('corrupt ROM (too many images)');
+    for (let i = 0; i < n; i++) {
+      const name = r.str(), iw = r.u16(), ih = r.u16(), len = r.u32();
+      r.check(len);
+      if (iw < 1 || ih < 1 || iw > R64.IMG_MAX_SIDE || ih > R64.IMG_MAX_SIDE) throw new Error('corrupt ROM (invalid image)');
+      images.push({ name, w: iw, h: ih, rgba: rle32Decode(r.b.subarray(r.n, r.n + len), iw * ih) });
+      r.n += len;
     }
+    R64.checkImages(images);
     let models = [];
-    if (fmt >= 3 && r.n < r.b.length) { models = R64.readModels(r); R64.checkModels(models, images); }
-    const sounds = fmt >= 3 && r.n < r.b.length ? R64.readSounds(r) : [];
+    if (r.n < r.b.length) { models = R64.readModels(r); R64.checkModels(models, images); }
+    const sounds = r.n < r.b.length ? R64.readSounds(r) : [];
     if (r.n !== r.b.length) throw new Error('corrupt ROM (unexpected data at the end)');
-    if (r64) {
-      R64.checkImages(images);
-      return { images, models, sounds, title, author, fps: fps === 30 ? 30 : 60, w, h, src: null, js: null, r64, colors };
-    }
-    const rom = R64.compile(src, { title, author, images, models, sounds, colors });
+    if (r64) return { images, models, sounds, title, author, fps: fps === 30 ? 30 : 60, w, h, src: null, js: null, r64 };
+    const rom = R64.compile(src, { title, author, images, models, sounds });
     rom.fps = fps === 30 ? 30 : 60;
     rom.w = w; rom.h = h;
     return rom;

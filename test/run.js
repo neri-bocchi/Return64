@@ -272,7 +272,6 @@ function init() print("init") end
 function update() n = n + 1 end
 function draw() if n == 3 then print("frame", frame(), "n", n) end end`, 3), ['init', 'frame\t3\tn\t3']));
 check('constants and resolution', () => eq(out('print(SW, SH, WHITE, BTN_A)'), '640\t480\t4294967295\t4'));
-check('constants and resolution (palette cartridge)', () => eq(out('-- colors: palette\nprint(SW, SH, WHITE, BTN_A, TRANSPARENT)'), '640\t480\t63\t4\tnil'));
 check('per-cartridge resolution (-- res:)', () => {
   const rom = R64.decodeROM(R64.encodeROM(R64.compile('-- res: 400x300\nprint(SW, SH)')));
   eq([rom.w, rom.h], [400, 300]);
@@ -351,22 +350,22 @@ check('gpu: default resolution 640x480', () => { const g = new R64.GPU(); eq([g.
 check('gpu: cls and pset', () => {
   const g = new R64.GPU();
   g.cls(R64.CONSTANTS.RED);
-  g.pset(5, 5, 63);
-  eq([g.pget(0, 0), g.pget(5, 5), g.pget(-1, 0)], [48, 63, 0]);
+  g.pset(5, 5, R64.CONSTANTS.WHITE);
+  eq([g.pget(0, 0), g.pget(5, 5), g.pget(-1, 0)], [0xFF0000FF, 0xFFFFFFFF, 0]);
 });
 check('gpu: cube in front of the camera covers the center', () => {
   const g = new R64.GPU();
-  g.cls(0); g.setCam(0, 0, -3, 0, 0, 0); g.prim('cube', 48);
-  if (g.pget(320, 240) === 0) throw new Error('the center should be painted');
-  if (g.pget(2, 2) !== 0) throw new Error('the corner should be empty');
+  g.cls(R64.CONSTANTS.BLACK); g.setCam(0, 0, -3, 0, 0, 0); g.prim('cube', R64.CONSTANTS.RED);
+  if (g.pget(320, 240) === R64.CONSTANTS.BLACK) throw new Error('the center should be painted');
+  if (g.pget(2, 2) !== R64.CONSTANTS.BLACK) throw new Error('the corner should be empty');
   eq(g.tris > 0 && g.tris <= 6, true, 'front faces only');
 });
 check('gpu: z-buffer (near hides far)', () => {
   const g = new R64.GPU();
   g.cls(0); g.setCam(0, 0, -5, 0, 0, 0); g.lighting = false;
-  g.prim('cube', 63);                                         // near, white
-  g.ident(); g.move(0, 0, 3); g.size(3); g.prim('cube', 48);  // far, red, drawn afterwards
-  eq(g.pget(320, 240), 63);
+  g.prim('cube', R64.CONSTANTS.WHITE);                                         // near, white
+  g.ident(); g.move(0, 0, 3); g.size(3); g.prim('cube', R64.CONSTANTS.RED);  // far, red, drawn afterwards
+  eq(g.pget(320, 240), R64.CONSTANTS.WHITE);
 });
 check('gpu: camera inside the object (near clipping) does not fail', () => {
   const g = new R64.GPU();
@@ -380,6 +379,8 @@ check('gpu: text scale 2 by default', () => {
 });
 
 // ---------- images ----------
+// palette index -> the 0xRRGGBBFF color pget returns (the test images are palette images, stored as RGBA)
+const P = (() => { const pal = R64.makePalette(); return i => pal[i * 3] * 16777216 + pal[i * 3 + 1] * 65536 + pal[i * 3 + 2] * 256 + 255; })();
 function sheet() {
   // 32x16: cell 1 red with a transparent pixel at (0,0), cell 2 green
   const px = new Uint8Array(32 * 16);
@@ -393,16 +394,11 @@ check('png: encode and decode', () => {
   const p = decodePNG(encodePNG(3, 2, rgba));
   eq([p.w, p.h, Array.from(p.rgba)], [3, 2, Array.from(rgba)]);
 });
-check('png: palette and conversion to the 64-color palette', () => {
-  const p = decodePNG(fs.readFileSync(path.join(exDir, '04_platforms', 'hero.png')));
-  const px = R64.quantizeRGBA(p.w, p.h, p.rgba);
-  eq([p.w, p.h, px[0], px[2 * 64 + 6], px[8 * 64 + 6]], [64, 16, 255, 36, 48]);   // transparent, brown hair, red shirt
-  eq(Array.from(R64.quantizeRGBA(2, 1, [250, 90, 0, 255, 0, 0, 0, 10])), [(3 << 4) | (1 << 2), 255]);
-});
 check('images: file names', () => eq([R64.imageName('My Café.PNG'), R64.imageName('a/b/background-01.png')], ['my_cafe', 'background_01']));
 check('images: round trip through the ROM', () => {
-  const rom = R64.decodeROM(R64.encodeROM(R64.compile('-- colors: palette\nprint(1)', { images: [sheet()] })));
-  eq([rom.images.length, rom.images[0].name, rom.images[0].w, Array.from(rom.images[0].px.slice(0, 3)), rom.images[0].px[20]], [1, 'sheet', 32, [255, 48, 48], 12]);
+  const rom = R64.decodeROM(R64.encodeROM(R64.compile('print(1)', { images: [sheet()] })));
+  const px = i => Array.from(rom.images[0].rgba.slice(i * 4, i * 4 + 4));
+  eq([rom.images.length, rom.images[0].name, rom.images[0].w, px(0), px(1), px(20)], [1, 'sheet', 32, [0, 0, 0, 0], [255, 0, 0, 255], [0, 255, 0, 255]]);
 });
 check('images: limits', () => {
   let ok = false;
@@ -415,10 +411,10 @@ check('images: corrupt ROM', () => {
   try { R64.decodeROM(b.slice(0, b.length - 10)); } catch (e) { ok = true; }
   if (!ok) throw new Error('corruption not detected');
 });
-function runCart(src, images, rgba) {
+function runCart(src, images) {
   const logs = [];
   const m = new R64.Machine({ onLog: s => logs.push(s), onError: () => {} });
-  m.load(R64.compile((rgba ? '' : '-- colors: palette\n') + src, { images }));
+  m.load(R64.compile(src, { images }));
   if (!m.error) m.runFrames(1);
   if (m.error) throw m.error;
   return { m, logs };
@@ -438,11 +434,11 @@ end`, [sheet()]);
   const g = m.gpu;
   eq(logs, ['1	nil	32	16']);
   eq([g.pget(0, 0), g.pget(1, 0), g.pget(20, 5), g.pget(110, 40), g.pget(200, 0), g.pget(231, 0), g.pget(363, 31), g.pget(364, 31), g.pget(300, 32)],
-    [0, 48, 12, 12, 48, 0, 12, 0, 0]);
+    [0, 48, 12, 12, 48, 0, 12, 0, 0].map(P));
 });
 check('images: glTile billboard', () => {
   const { m } = runCart('grid("sheet", 16) function draw() cls(0) glCam(0, 0, -5, 0, 0, 0) glTile("sheet", 2, 0, 0, 0, 2) end', [sheet()]);
-  eq(m.gpu.pget(320, 240), 12);
+  eq(m.gpu.pget(320, 240), P(12));
 });
 check('textures: cube, repeated plane, glTriT and non-power-of-2 sizes', () => {
   // 4x4 texture: left half red, right half green
@@ -461,7 +457,7 @@ function draw()
   glTriT(-1.5,-0.9,0, 0,1,  -1.5,-0.2,0, 0,0,  -0.8,-0.9,0, 1,1)
 end`, [tx, tx3]);
   const g = m.gpu;
-  eq([g.pget(300, 240), g.pget(340, 240), g.pget(320, 25), g.pget(135, 350)], [48, 12, 3, 15]);
+  eq([g.pget(300, 240), g.pget(340, 240), g.pget(320, 25), g.pget(135, 350)], [48, 12, 3, 15].map(P));
 });
 check('textures: correct perspective on a sloped floor', () => {
   // long floor with the texture repeated: the stripes must get smaller with distance
@@ -815,47 +811,20 @@ print(w:zoneDrawn(w:zone(8, 1.5, 8)), w:zoneDrawn(999), w:style(7), #w:surfaces(
   });
 }
 
-// ---------- color v2: palette (v2-v4) and RGBA (v5-v6) cartridges ----------
-// Legacy regression: cartridges built before color v2 (test/legacy/: <game>-v3.r64 = Lua source, <game>.r64 = R64 ASM
-// from the old native r64n) must look exactly as they did. The expected PNGs are from the web version before the
-// change (node cli/r64.js run <game>-v3.r64 --frames 150 [--press A]); 05_dungeon uses math.random, so its PNGs were
-// made with Date.now fixed at 1234567, like here.
-const legDir = path.join(__dirname, 'legacy');
-function shot(bytes, press, frames) {
-  const now = Date.now;
-  Date.now = () => 1234567;
-  try {
-    const m = new R64.Machine({ onLog: () => {}, onError: () => {} });
-    m.load(bytes);
-    if (press) m.input.keys |= 1 << 4;
-    for (let i = 0; i < frames; i++) if (!(m.step() && m.render())) break;
-    if (m.error) throw m.error;
-    return m;
-  } finally { Date.now = now; }
-}
-function samePNG(m, file) {
-  const p = decodePNG(fs.readFileSync(file)), px = m.gpu.pixels;
-  if (p.w !== m.gpu.w || p.h !== m.gpu.h) throw new Error('different size');
-  let bad = 0;
-  for (let i = 0; i < px.length; i += 4) if (px[i] !== p.rgba[i] || px[i + 1] !== p.rgba[i + 1] || px[i + 2] !== p.rgba[i + 2]) bad++;
-  if (bad) throw new Error(`${bad} pixels differ from ${path.basename(file)}`);
-}
-for (const g of ['01_hello', '05_dungeon', '09_fortress']) {
-  for (const [cart, kind] of [[g + '-v3.r64', 'v3'], [g + '.r64', 'v4']]) {
-    check(`legacy ${kind} ${g} looks as before`, () => {
-      const bytes = new Uint8Array(fs.readFileSync(path.join(legDir, cart)));
-      eq(bytes[4], kind === 'v3' ? 3 : 4);
-      for (const press of ['none', 'A']) samePNG(shot(bytes, press === 'A', 150), path.join(legDir, `${g}-${press}-web.png`));
-    });
+// ---------- colors: 0xRRGGBBAA (cartridges v5 and v6) ----------
+check('old palette cartridges (v2-v4) are rejected with a clear message', () => {
+  const b = R64.encodeROM(R64.compile('print(1)'));
+  for (const v of [2, 3, 4]) {
+    b[4] = v;
+    const crcT = new Uint32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+    let c = 0xffffffff;
+    for (let i = 0; i < b.length - 4; i++) c = crcT[(c ^ b[i]) & 0xff] ^ (c >>> 8);
+    new DataView(b.buffer).setUint32(b.length - 4, (c ^ 0xffffffff) >>> 0, true);
+    let msg = '';
+    try { R64.decodeROM(b); } catch (e) { msg = e.message; }
+    eq(msg, `old ROM version ${v} (palette colors): it is no longer supported; rebuild it from its .lua`);
   }
-}
-check('legacy: old cartridges keep palette colors, constants and VRAM', () => {
-  const m = shot(new Uint8Array(fs.readFileSync(path.join(legDir, '09_fortress-v3.r64'))), false, 1);
-  eq([m.rom.colors, m.gpu.rgba, m.rt.G.get('WHITE'), m.rt.G.get('TRANSPARENT')], ['palette', false, 63, undefined]);
-  eq(m.gpu.imageVram, m.rom.images.reduce((a, im) => a + im.w * im.h, 0));
 });
-
-// RGBA cartridges
 function rgbaRun(src, frames, images) {
   const logs = [];
   const m = new R64.Machine({ onLog: s => logs.push(s), onError: () => {} });
@@ -869,15 +838,13 @@ const hex = v => '0x' + (v >>> 0).toString(16).toUpperCase().padStart(8, '0');
 check('rgba: rgb()', () => {
   eq(out('print(rgb(255, 128, 0), rgb(255, 128, 0, 64), rgb(-5, 300, 1.9, 0.5), rgb(), math.type(rgb(1, 2, 3)))'),
     `${0xFF8000FF}\t${0xFF800040}\t${0x00FF0100}\t255\tinteger`);
-  eq(out('-- colors: palette\nprint(rgb(3, 1, 0), rgb(9, -1, 2, 200))'), '52\t50');   // palette: unchanged (0-3, alpha ignored)
 });
 check('rgba: constants', () => {
-  const K = R64.COLOR_CONSTANTS_RGBA, pal = R64.makePalette();
-  for (const k of Object.keys(K)) {
-    if (k === 'TRANSPARENT') { eq(K[k], 0); continue; }
-    const i = R64.CONSTANTS[k] * 3;
-    eq(hex(K[k]), hex(pal[i] * 16777216 + pal[i + 1] * 65536 + pal[i + 2] * 256 + 255), k);
-  }
+  const K = R64.COLORS, idx = { BLACK: 0, DBLUE: 2, BLUE: 3, DGREEN: 8, TEAL: 10, SKY: 27, GREEN: 12, LIME: 44, CYAN: 15, DRED: 32,
+    PURPLE: 34, BROWN: 36, GRAY: 21, LGRAY: 42, RED: 48, MAGENTA: 51, ORANGE: 56, PINK: 58, YELLOW: 60, CREAM: 62, WHITE: 63 };
+  eq(Object.keys(K).sort(), Object.keys(idx).concat('TRANSPARENT').sort());
+  for (const k of Object.keys(idx)) eq(hex(K[k]), hex(P(idx[k])), k);   // the colors of the 64-color palette
+  eq([K.TRANSPARENT, R64.CONSTANTS.WHITE], [0, 0xFFFFFFFF]);
   eq(out('print(WHITE, BLACK, RED, TRANSPARENT, SKY, BTN_A)'), `${0xFFFFFFFF}\t255\t${0xFF0000FF}\t0\t${0x55AAFFFF}\t4`);
 });
 check('rgba: pget, cls ignores alpha, color wrap and negatives', () => {
@@ -956,59 +923,52 @@ check('rgba: VRAM accounting', () => {
   const im = { name: 'i', w: 10, h: 10, px: new Uint8Array(100) };
   const tri = 'glMkMesh({0,0,0, 1,0,0, 0,1,0, 1})';
   const a = rgbaRun(`a = ${tri} b = glMkMesh({0,0,0, 1,0,0, 0,1,0, 1}, {0,0, 1,0, 0,1})`, 0, [im]).m;
-  const p = rgbaRun(`-- colors: palette\na = ${tri} b = glMkMesh({0,0,0, 1,0,0, 0,1,0, 1}, {0,0, 1,0, 0,1})`, 0, [im]).m;
-  eq([a.gpu.imageVram, a.gpu.vramUsed, p.gpu.imageVram, p.gpu.vramUsed], [400, 400 + 40 + 64, 100, 100 + 37 + 61]);
+  eq([a.gpu.imageVram, a.gpu.vramUsed], [400, 400 + 40 + 64]);
 });
 check('rgba: v5 ROM round trip and "-- colors:" meta', () => {
   const im = { name: 'q', w: 300, h: 2, rgba: new Uint8Array(2400).map((_, i) => (i % 4 === 3 ? (i < 1200 ? 255 : 7) : (i >> 2) & 255)) };
   const rom = R64.compile('-- title: T\nprint(1)', { images: [im] });
   const bytes = R64.encodeROM(rom);
-  eq([rom.colors, bytes[4]], ['rgba', 5]);
+  eq(bytes[4], 5);
   const r = R64.decodeROM(bytes);
-  eq([r.colors, r.title, r.images[0].w, r.images[0].h], ['rgba', 'T', 300, 2]);
+  eq([r.title, r.images[0].w, r.images[0].h], ['T', 300, 2]);
   eq(Array.from(r.images[0].rgba), Array.from(im.rgba));
-  const lp = R64.compile('-- colors: palette\nprint(1)', { images: [im] });
-  eq([lp.colors, R64.encodeROM(lp)[4], R64.compile('--colors:rgba\nprint(1)').colors, R64.encodeROM(R64.compile('-- colors: rgba\nx = 1'))[4]], ['palette', 3, 'rgba', 5]);
-  eq(lp.images[0].px[0], R64.quantizeRGBA(1, 1, im.rgba.slice(0, 4))[0]);
-  const e = compileErr('print(1)\n-- colors: 16bit\n', /invalid colors '16bit' \(use palette or rgba\)/);
-  eq(e.line, 2);
+  eq([R64.encodeROM(R64.compile('--colors:rgba\nprint(1)'))[4], R64.encodeROM(R64.compile('-- colors: rgba\nx = 1'))[4]], [5, 5]);   // accepted, changes nothing
+  eq(compileErr('print(1)\n-- colors: 16bit\n', /invalid colors '16bit' \(only rgba is supported\)/).line, 2);
+  eq(compileErr('-- colors: palette\nprint(1)', /palette colors are no longer supported \(remove the '-- colors:' line\)/).line, 1);
   eq(R64.ROM_MAX_BYTES, 16 * 1024 * 1024);
-  // the loaded version wins over the source: a v3 cartridge is palette even if it has no meta line
-  eq(R64.decodeROM(R64.encodeROM(Object.assign({}, R64.compile('print(WHITE)'), { colors: 'palette' }))).colors, 'palette');
 });
 check('rgba: v6 (R64 ASM) cartridges use RGBA colors', () => {
-  const b = new Uint8Array(fs.readFileSync(path.join(legDir, '01_hello.r64')));
-  b[4] = 6;
-  const crcT = new Uint32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
-  let c = 0xffffffff;
-  for (let i = 0; i < b.length - 4; i++) c = crcT[(c ^ b[i]) & 0xff] ^ (c >>> 8);
-  new DataView(b.buffer).setUint32(b.length - 4, (c ^ 0xffffffff) >>> 0, true);
   const m = new R64.Machine({ onLog: () => {}, onError: () => {} });
-  m.load(b);
+  m.load(new Uint8Array(fs.readFileSync(path.join(__dirname, 'r64', '01_hello.r64'))));
   if (m.error) throw m.error;
-  eq([m.rom.colors, m.gpu.rgba, m.rt.G.get('WHITE'), m.rt.G.get('TRANSPARENT')], ['rgba', true, 0xFFFFFFFF, 0]);
+  eq([m.rom.r64 !== null, m.rt.G.get('WHITE'), m.rt.G.get('TRANSPARENT')], [true, 0xFFFFFFFF, 0]);
 });
-check('rgba: glFog(-1) turns fog off in both modes', () => {
-  for (const meta of ['', '-- colors: palette\n']) {
-    const { logs } = rgbaRun(meta + 'function draw() cls(BLACK) glLit(false) glCam(0, 0, -3, 0, 0, 0) glFog(0.1, 0.2, BLUE) glFog(0, 1, -1) glCube(RED) print(pget(320, 240) == RED) end', 1);
-    eq(logs, ['true']);
-  }
+check('rgba: glFog(-1) turns fog off', () => {
+  const { logs } = rgbaRun('function draw() cls(BLACK) glLit(false) glCam(0, 0, -3, 0, 0, 0) glFog(0.1, 0.2, BLUE) glFog(0, 1, -1) glCube(RED) print(pget(320, 240) == RED) end', 1);
+  eq(logs, ['true']);
 });
-check('rgba: IDE image storage (old palette format and RGBA)', () => {
+check('rgba: IDE image storage (palette images of old IDE versions and .glb atlases, and RGBA)', () => {
   const old = R64.imageToJSON(sheet());
   eq(Object.keys(old).sort(), ['h', 'name', 'rle', 'w']);
   eq(Array.from(R64.imageFromJSON(old).px), Array.from(sheet().px));
+  eq(Array.from(R64.imageFor(R64.imageFromJSON(old)).rgba.slice(0, 8)), [0, 0, 0, 0, 255, 0, 0, 255]);   // converted to RGBA
   const im = { name: 'z', w: 3, h: 1, rgba: Uint8Array.from([1, 2, 3, 4, 1, 2, 3, 4, 250, 0, 0, 255]) };
   eq(Array.from(R64.imageFromJSON(JSON.parse(JSON.stringify(R64.imageToJSON(im)))).rgba), Array.from(im.rgba));
 });
-check('rgba: PNG import keeps RGBA (palette sources are quantized as before)', () => {
+check('rgba: PNG import keeps RGBA', () => {
   const imgs = loadImageDir(path.join(exDir, '04_platforms'), R64);
   const hero = imgs.find(i => i.name === 'hero');
   const p = decodePNG(fs.readFileSync(path.join(exDir, '04_platforms', 'hero.png')));
   eq(Array.from(hero.rgba.slice(0, 64)), Array.from(p.rgba.slice(0, 64)));
-  const lp = R64.compile('-- colors: palette\nprint(1)', { images: imgs });
-  eq(Array.from(lp.images.find(i => i.name === 'hero').px), Array.from(R64.quantizeRGBA(p.w, p.h, p.rgba)));
 });
+function samePNG(m, file) {
+  const p = decodePNG(fs.readFileSync(file)), px = m.gpu.pixels;
+  if (p.w !== m.gpu.w || p.h !== m.gpu.h) throw new Error('different size');
+  let bad = 0;
+  for (let i = 0; i < px.length; i += 4) if (px[i] !== p.rgba[i] || px[i + 1] !== p.rgba[i + 1] || px[i + 2] !== p.rgba[i + 2]) bad++;
+  if (bad) throw new Error(`${bad} pixels differ from ${path.basename(file)}`);
+}
 check('rgba: test/alpha.lua matches test/alpha.png (shared with the native version)', () => {
   const src = fs.readFileSync(path.join(__dirname, 'alpha.lua'), 'utf8');
   const images = loadImageDir(path.join(__dirname, 'alpha'), R64);

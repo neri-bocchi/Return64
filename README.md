@@ -19,7 +19,7 @@ into **`.r64` cartridges**. The same cartridge runs in two consoles:
 | Component | Specification |
 |---|---|
 | Screen | 640×480 (4:3) by default and at most; each game can ask for a smaller one with `-- res: 320x240` |
-| Colors | 32-bit `0xRRGGBBAA` (8 bits per channel) with alpha 0-255 and blending, like Vircon32. Cartridges from before keep their 64-color palette |
+| Colors | 32-bit `0xRRGGBBAA` (8 bits per channel) with alpha 0-255 and blending, like Vircon32 |
 | Rendering | Z-buffer, flat shading, perspective-correct textures, fog, near-plane clipping, billboards and alpha blending |
 | 3D primitives | `glCube`, `glPlane`, `glPyramid`, `glSphere`, `glCyl`, `glTri`, `glLine`, `glSpr`, custom meshes (`glMkMesh`) and `.glb` models (`glModel`) |
 | CPU | **R64 CPU** at 12 MHz: **200,000 cycles per frame** at 60 fps. Every Lua instruction and every console function costs cycles (see [The R64 CPU](#the-r64-cpu)) |
@@ -44,7 +44,7 @@ rules of the specification are in [`SPEC.md`](SPEC.md).
 | Where | `src/`, `web/player.html`, `web/ide.html`, `cli/r64.js` | `native/` (`r64n`), and `web/native/` as WebAssembly |
 | Lua | Own Lua 5.3 compiler: Lua is translated to JavaScript when the cartridge is loaded | Official Lua 5.3.6, whose bytecode is translated to **R64 ASM** |
 | Builds | `.r64` v5: the Lua source code travels in the cartridge (the IDE can open it again) | `.r64` v6: only R64 ASM, without the source code (`--source` makes a v5) |
-| Runs | v2 to v6 (v6 with its own R64 CPU interpreter, `src/r64vm.js`) | v2 to v6 (v5 is compiled with the official Lua when it loads) |
+| Runs | v5 and v6 (v6 with its own R64 CPU interpreter, `src/r64vm.js`) | v5 and v6 (v5 is compiled with the official Lua when it loads) |
 | Drawing | Software rasterizer in JavaScript: the browser only receives a 1.9 MB framebuffer per frame, so it works on very modest GPUs (no WebGL) | **OpenGL** (ES 2.0 on the board, 2.1 on macOS) and the same software rasterizer, in C, as the reference. The tests check that both give the same image |
 | CPU budget | Measured and reported, but a frame that goes over is **not** held back | **Enforced**: the game pauses in the middle of the frame and goes on in the next one (it slows down, like a real console) |
 | RAM | No limit | 16 MB: going over gives "not enough memory" |
@@ -370,7 +370,7 @@ The full reference of the console functions, the constants and the colors is in
 | `native/src/r64asm.c` | R64 CPU: Lua bytecode → R64 ASM translator, verifier, loader and disassembler |
 | `native/src/console.c` | The console: memory limit, cycles, BIOS functions, saves, synthesizer and sound mixer |
 | `native/src/gpu.c` / `glr.c` | Software rasterizer (the reference) and OpenGL ES renderer |
-| `native/src/cart.c` / `model.c` / `wav.c` | Cartridges v2 to v6, `.glb` models and `.wav` sounds |
+| `native/src/cart.c` / `model.c` / `wav.c` | Cartridges v5 and v6, `.glb` models and `.wav` sounds |
 | `native/src/main.c` | Command line and SDL2 (window, keyboard, joysticks, audio) |
 | `native/bench/` | Cartridges that push the console to its limit (`r64n bench`) |
 
@@ -392,7 +392,7 @@ The file contains, in order:
 - recorded sounds, only if there are any: name, rate, bits (8 or 16), number of samples and the mono samples (details in `src/sound.js`)
 - CRC32
 
-Versions 2, 3 and 4 (64-color palette, images stored as RLE palette indices) are still read and look exactly as before. Version 1 ROMs (R64Script) are rejected with a clear message.
+Older versions (1 to 4, from before 32-bit color) are rejected with a clear message: rebuild them from their `.lua`.
 
 ## Ideas for the future
 - Coroutines (they would allow writing scenes and animations in sequence).

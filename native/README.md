@@ -12,13 +12,12 @@ game.lua + game/*.png ──► r64n build ──► game.r64 (v6: R64 ASM, with
 ```
 
 When running, the console converts the R64 ASM to Lua bytecode and **verifies all of it** before running it.
-The web version's v5 cartridges (with the Lua code) run too, and so do all the older ones (v2 to v4).
+The web version's v5 cartridges (with the Lua code) run too. Older cartridges (v2 to v4, with the 64-color palette)
+are no longer supported: rebuild them from their `.lua`.
 
 **Colors:** colors are 32-bit **0xRRGGBBAA** (8 bits per channel plus alpha, `0xFF0000FF` is opaque red,
 `0xFF000080` half-transparent red, `TRANSPARENT` = `0x00000000`). Everything blends with full 0-255 alpha:
-2D, images, sprites, text and 3D. Cartridges from before color v2 (v2, v3 and v4) keep the old **64-color
-palette** (colors 0-63) and draw exactly as before; a source with the line `-- colors: palette` is built that way
-too (v4, or v3 with `--source`).
+2D, images, sprites, text and 3D.
 
 ## Virtual hardware
 
@@ -27,7 +26,7 @@ too (v4, or v3 with `--source`).
 | CPU | **R64 CPU** at **12 MHz** (200,000 cycles per frame): official Lua 5.3 translated to R64 ASM, with the cycle cost of each instruction (see `CPU.md`) |
 | RAM | **16 MB** for the program. It is a real limit: going over gives "not enough memory" |
 | VRAM | **64 MB** for the cartridge images (4 bytes per pixel) and the meshes of `glMkMesh` and `glModel` (40 bytes per triangle, 64 with UV). Palette cartridges: 1 byte per pixel, 37 and 61 bytes per triangle. Going over gives "out of VRAM" |
-| Cartridge | `.r64` of up to **16 MB**: **R64 ASM** (v6, without the source code) or Lua code (v5, the web's), plus RGBA images, models, title, resolution and CRC32. v4/v3 are the same with the 64-color palette |
+| Cartridge | `.r64` of up to **16 MB**: **R64 ASM** (v6, without the source code) or Lua code (v5, the web's), plus RGBA images, models, title, resolution and CRC32 |
 | GPU | up to **640×480**, 32-bit color with alpha blending, **100,000 triangles per frame** with its own budget (the CPU does not pay per triangle). Z-buffered triangles, perspective-correct textures, fog, sprites and text (the console's 3×5 font or custom fonts from a PNG with `font`) |
 | Sound | 8 voices: square, triangle, sawtooth, sine and noise, or recorded `.wav` sounds (`sfx`) |
 | Saves | `savedata` / `loaddata` in `game.sav` |
@@ -55,7 +54,6 @@ make test            # automated tests
 ./r64n run ../examples/05_dungeon.lua         # play straight from the code (F11 fullscreen, Esc quits)
 ./r64n build ../examples/02_tunnel.lua        # -> ../examples/02_tunnel.r64 (v6, R64 ASM)
 ./r64n build game.lua --source                # v5 cartridge with the code (it can be opened and edited in the web IDE)
-                                              # ("-- colors: palette" in the source: v4 and v3)
 ./r64n dump ../examples/02_tunnel.r64         # disassembles the R64 ASM
 ./r64n run ../examples/roms/02_tunnel.r64             # cartridges made by the web version
 ./r64n test ../examples/03_forest.lua --frames 300 --press UP --png shot.png
@@ -82,7 +80,7 @@ make test            # automated tests
   ```
 - Only known difference: a triangle that is entirely farther than the end of the fog is not drawn by the software renderer, while OpenGL paints it with the fog color. It only shows if the background is not the fog color.
 
-**In the browser (WebAssembly):** `make web` builds this same console with Emscripten into `../web/native/`, together with the examples as v4 cartridges. With the local server (`npm run serve`) it opens at `http://localhost:8064/web/native/`; `?rom=cartridges/06_bounce.r64` opens another game. It is the same C: official Lua 5.3, R64 CPU with its cycles and slowdown, 16 MB of RAM, 64 MB of VRAM, keyboard, 4 joysticks, sound and saves (in the browser).
+**In the browser (WebAssembly):** `make web` builds this same console with Emscripten into `../web/native/`, together with the examples as v6 cartridges. With the local server (`npm run serve`) it opens at `http://localhost:8064/web/native/`; `?rom=cartridges/06_bounce.r64` opens another game. It is the same C: official Lua 5.3, R64 CPU with its cycles and slowdown, 16 MB of RAM, 64 MB of VRAM, keyboard, 4 joysticks, sound and saves (in the browser).
 
 **Controls:**
 - **Player 1:** the keyboard (arrows or WASD; A = Z/Space; B = X; X = C; Y = V; START = Enter) and the first joystick.
@@ -116,7 +114,7 @@ The spec rule is that the reference board runs **any valid cartridge** at 60 fps
 | `gpu_meshes` | The 100,000 triangles in meshes of 2,000 |
 | `worst_case` | Everything together: 96,000 triangles, the CPU full and a text HUD |
 | `gpu_fill`, `draw2d_fill` | Planes and rectangles that cover the whole screen, thousands of times per frame |
-| `draw2d_alpha`, `gpu_alpha` | Like `draw2d` and `gpu_fill`, but translucent: every pixel is blended (RGBA cartridges; the others use `-- colors: palette`) |
+| `draw2d_alpha`, `gpu_alpha` | Like `draw2d` and `gpu_fill`, but translucent: every pixel is blended (the others use opaque colors) |
 
 Results on an M1 Mac (p95, ms per frame):
 
@@ -165,7 +163,7 @@ On a Mac, emulating and drawing a frame of the dungeon takes about 0.3 ms with O
 | `src/gpu.c` | rasterizer: 2D, sprites, triangles, textures, fog and alpha blending (the reference renderer) |
 | `bench/` | synthetic cartridges for `r64n bench` |
 | `src/glr.c` | OpenGL ES 2.0 renderer: 3D with the real GPU, with the same results as `gpu.c` |
-| `src/cart.c` | `.r64` cartridges (v2 to v6: Lua code or R64 ASM, palette or RGBA images) and building from `.lua` + PNG + `.glb` |
+| `src/cart.c` | `.r64` cartridges (v5 and v6: Lua code or R64 ASM, RGBA images) and building from `.lua` + PNG + `.glb` |
 | `src/model.c` | `.glb` models (with its own JSON reader): mesh, texture atlas and animation, same as `src/model.js`; and the `glModel` meshes |
 | `src/jpeg.c` | own baseline JPEG reader, for the model textures |
 | `src/r64asm.c` | R64 CPU: Lua to R64 ASM translator, verifier, loader and disassembler |
@@ -176,7 +174,7 @@ On a Mac, emulating and drawing a frame of the dungeon takes about 0.3 ms with O
 The core (Lua, GPU, cartridges and console) **does not depend on the operating system**: for another platform it is enough to rewrite `main.c`.
 
 ## Differences with the web version
-- **v6 and v4 cartridges (R64 ASM):** the web runs them too, with its own interpreter (`src/r64vm.js`). Since they do not carry the code, the IDE plays them but cannot edit them; for that, build with `--source`.
+- **v6 cartridges (R64 ASM):** the web runs them too, with its own interpreter (`src/r64vm.js`). Since they do not carry the code, the IDE plays them but cannot edit them; for that, build with `--source`.
 - **Cycles on the web:** the web charges the cycles of each instruction and of `SYS`, but does not hold the game back when it goes over the frame (it only stops an infinite loop).
 - **Real Lua:** the native version uses official Lua 5.3, so it distinguishes integers from floats: `10 / 2` shows `5.0` and `2^10` shows `1024.0`, as in PC Lua. The web shows them as `5` and `1024`. To show numbers on screen, use `math.floor` or `string.format`.
 - **Messages:** Lua's error messages are shown as Lua writes them; a few get a hint about the likely cause (`not enough memory`, `stack overflow`).

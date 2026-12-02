@@ -65,7 +65,7 @@ EMSCRIPTEN_KEEPALIVE uint32_t *r64w_fb(void) { return loaded ? con.gpu.fb : NULL
 EMSCRIPTEN_KEEPALIVE int r64w_width(void) { return loaded ? con.gpu.w : SCREEN_W; }
 EMSCRIPTEN_KEEPALIVE int r64w_height(void) { return loaded ? con.gpu.h : SCREEN_H; }
 EMSCRIPTEN_KEEPALIVE int r64w_fps(void) { return have_cart ? cart.fps : FPS; }
-EMSCRIPTEN_KEEPALIVE int r64w_cart_version(void) { return have_cart ? (cart.obj ? (cart.rgba ? 6 : 4) : (cart.rgba ? 5 : 3)) : 0; }
+EMSCRIPTEN_KEEPALIVE int r64w_cart_version(void) { return have_cart ? (cart.obj ? 6 : 5) : 0; }
 
 /* statistics: cycles of the last frame (and of the current frame if it slowed down), budget, memory */
 EMSCRIPTEN_KEEPALIVE int r64w_cycles(void) { return loaded ? (int)(con.mid_frame ? con.frame_used : con.last_frame_used) : 0; }

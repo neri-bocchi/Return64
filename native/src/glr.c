@@ -152,12 +152,10 @@ static const char *VS_QUAD =
   "void main() { vT = aT; gl_Position = vec4(aP, 0.0, 1.0); }\n";
 static const char *FS_QUAD = FS_PRECISION
   "uniform sampler2D uTex; uniform float uKey; varying vec2 vT;\n"
-  /* uKey 0: opaque copy; 1: 2D layer of a palette cartridge (opaque or transparent);
-     2: 2D layer with premultiplied alpha (blended with ONE, ONE_MINUS_SRC_ALPHA) */
+  /* uKey 0: opaque copy; 1: 2D layer with premultiplied alpha (blended with ONE, ONE_MINUS_SRC_ALPHA) */
   "void main() {\n"
   "  vec4 c = texture2D(uTex, vT);\n"
-  "  if (uKey > 1.5) { if (c.a < 0.5 / 255.0) discard; gl_FragColor = c; return; }\n"
-  "  if (uKey > 0.5 && c.a < 0.5) discard;\n"
+  "  if (uKey > 0.5) { if (c.a < 0.5 / 255.0) discard; gl_FragColor = c; return; }\n"
   "  gl_FragColor = vec4(c.rgb, 1.0);\n"
   "}\n";
 
@@ -290,8 +288,8 @@ static void blending(Glr *r, int b) {
   else { if (!r->blend) glEnable(GL_BLEND); glBlendFunc(b == 1 ? GL_SRC_ALPHA : GL_ONE, GL_ONE_MINUS_SRC_ALPHA); }
   r->blend = b;
 }
-/* 3D of RGBA cartridges blends; palette ones only have opaque colors */
-static void blend3d(Glr *r) { blending(r, r->g->rgba ? 1 : 0); }
+/* 3D blends with the alpha of its colors */
+static void blend3d(Glr *r) { blending(r, 1); }
 /* depth test: 0 = off, or the function (GL_LESS, GL_LEQUAL) */
 static void depth(Glr *r, GLenum f) {
   if (r->depth == f) return;
@@ -395,10 +393,9 @@ static void hw_flush2d(Gpu *g) {
     glVertexAttribPointer(r->pq_aP, 2, GL_FLOAT, GL_FALSE, 16, (void *)0);
     glVertexAttribPointer(r->pq_aT, 2, GL_FLOAT, GL_FALSE, 16, (void *)8);
     bind_tex(r, r->tex_ov);
-    int key = g->rgba ? 2 : 1;
-    if (r->pq_key != key) { glUniform1f(r->pq_uKey, (float)key); r->pq_key = key; }
+    if (r->pq_key != 1) { glUniform1f(r->pq_uKey, 1.0f); r->pq_key = 1; }
     depth(r, 0);
-    blending(r, g->rgba ? 2 : 0);
+    blending(r, 2);
     glDrawArrays(GL_TRIANGLES, 0, nv);
   }
   gpu_clear_dirty(g);

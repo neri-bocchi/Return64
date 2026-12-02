@@ -30,17 +30,9 @@ The specification is **frozen**: it is not changed to make room for a game. Ther
 
 ## Changes from v1
 
-v2 replaces the fixed 64-color palette with 32-bit color, the same model as Vircon32 (8 bits per channel and
-an alpha channel). Following rule 4, **every v1 cartridge still runs exactly as before**:
-
-| | v1 cartridges (versions 2-4) | v2 cartridges (versions 5-6) |
-|---|---|---|
-| Colors in the API | palette index 0-63 | `0xRRGGBBAA` |
-| Images | palette indices, transparent or opaque | RGBA, alpha 0-255 |
-| VRAM | 1 byte per image pixel; 37 bytes per triangle, 61 with UVs | 4 bytes per image pixel; 40 bytes per triangle, 64 with UVs |
-
-The cartridge version decides the mode. A source that still uses palette indices can keep building v1
-cartridges with the line `-- colors: palette`. Cycle costs did not change.
+v2 replaced the fixed 64-color palette with 32-bit color, the same model as Vircon32 (8 bits per channel and
+an alpha channel). The palette cartridges of v1 (versions 2-4) are no longer supported: the consoles reject
+them with a message asking to rebuild them from their `.lua`. Cycle costs did not change.
 
 ## What happens when a limit is exceeded
 
@@ -61,7 +53,7 @@ cartridges with the line `-- colors: palette`. Cycle costs did not change.
    Other devices may run slower if they cannot keep up, but the game behaves the same.
 3. **The specification does not grow for a game.** If a game does not fit, the game is optimized. The tools
    (model converter, editor, IDE) can keep growing.
-4. **Changes only with a new version.** A new version must keep running every cartridge of the previous ones (v2 runs all v1 cartridges).
+4. **Changes only with a new version.** The hardware does not change within a version: every cartridge of that version runs the same.
 
 ## Pending to close v2
 

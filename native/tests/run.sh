@@ -25,11 +25,8 @@ fi
 # virtual GPU: 100000 triangles per frame; if it goes over, the frame slows down (the CPU does not pay per triangle)
 if $R test tests/gpu.lua --frames 10 2>&1 | grep -q "slow frames"; then fail "GPU within budget"; else pass; fi
 if $R test tests/gpu.lua --frames 10 --press A 2>&1 | grep -q "slow frames"; then pass; else fail "GPU over the triangle budget"; fi
-# mesh limits: 20000 triangles, 512 meshes, 64 MB of VRAM (same in the web version); 40 bytes per triangle in RGBA
-# cartridges, 37 with the palette ("-- colors: palette")
+# mesh limits: 20000 triangles, 512 meshes, 64 MB of VRAM (same in the web version); 40 bytes per triangle
 if $R test tests/meshes.lua --frames 1 2>/dev/null | diff -q tests/meshes.expected - >/dev/null; then pass; else fail "mesh and VRAM limits"; fi
-{ echo '-- colors: palette'; cat tests/meshes.lua; } > "$T/meshes_pal.lua"
-if $R test "$T/meshes_pal.lua" --frames 1 2>/dev/null | diff -q tests/meshes_palette.expected - >/dev/null; then pass; else fail "mesh and VRAM limits (palette)"; fi
 if command -v node >/dev/null 2>&1; then
   if node ../cli/r64.js run tests/meshes.lua --frames 1 2>/dev/null | sed -n 's/^log: //p' | diff -q tests/meshes.expected - >/dev/null; then pass; else fail "mesh and VRAM limits in the web version"; fi
 fi
@@ -53,12 +50,6 @@ case "$($R bench bench/cpu_arithmetic.lua bench/gpu_meshes.lua --frames 5 --seco
 
 # .glb models: glModel with a texture (correctly oriented), plain color and animation (same on the web)
 if $R test tests/models.lua --img tests/models --frames 1 2>/dev/null | grep -v '^OK' | diff -q tests/models.expected - >/dev/null; then pass; else fail "glb models"; fi
-{ echo '-- colors: palette'; cat tests/models.lua; } > "$T/models_pal.lua"
-if $R test "$T/models_pal.lua" --img tests/models --frames 1 2>/dev/null | grep -v '^OK' | diff -q tests/models_palette.expected - >/dev/null; then pass; else fail "glb models (palette)"; fi
-# the .glb conversion does not depend on the color mode: the palette cartridge carries the same model section
-if $R build tests/models.lua --img tests/models -o "$T/modr.r64" >/dev/null 2>&1 && $R build "$T/models_pal.lua" --img tests/models -o "$T/modp.r64" >/dev/null 2>&1 &&
-   $R test "$T/modp.r64" --frames 1 2>/dev/null | grep -v '^OK' | diff -q tests/models_palette.expected - >/dev/null &&
-   $R test "$T/modr.r64" --frames 1 2>/dev/null | grep -v '^OK' | diff -q tests/models.expected - >/dev/null; then pass; else fail "models in v4 and v6 cartridges"; fi
 if command -v node >/dev/null 2>&1; then
   if node ../cli/r64.js run tests/models.lua --img tests/models --frames 1 2>/dev/null | sed -n 's/^log: //p' | diff -q tests/models.expected - >/dev/null; then pass; else fail "glb models in the web version"; fi
   # the cartridge with models built here and the one built on the web carry the same meshes and textures
@@ -92,40 +83,33 @@ fi
 mkdir -p "$T/badw"; printf 'RIFFxxxxWAVEjunk' > "$T/badw/x.wav"; printf 'print(1)' > "$T/badw.lua"
 case "$($R build "$T/badw.lua" -o "$T/badw.r64" 2>&1)" in *"x.wav"*"WAV"*) pass ;; *) fail "a broken .wav gives a clear error" ;; esac
 
-# color v2: RGBA cartridges (v5/v6, the default) and palette ones (v2-v4, "-- colors: palette")
+# colors: 0xRRGGBBAA (cartridges v5/v6)
 # - colors.lua: constants, rgb(), pget, wrap-around, alpha in 2D, images, sprites, fonts and 3D, glFog(-1)
 if $R test tests/colors.lua --frames 2 2>/dev/null | diff -u tests/colors.expected - > "$T/diff"; then pass; else fail "RGBA colors"; cat "$T/diff"; fi
-# - VRAM: RGBA images take 4 bytes per pixel (tests/colors/big.png is 512x512: 1 MB), palette ones 1
+# - VRAM: images take 4 bytes per pixel (tests/colors/big.png is 512x512: 1 MB)
 case "$($R test tests/colors.lua --frames 1 2>&1)" in *"VRAM 1.0 MB"*) pass ;; *) fail "VRAM of RGBA images" ;; esac
-{ echo '-- colors: palette'; cat tests/colors.lua; } > "$T/colors_pal.lua"
-case "$($R test "$T/colors_pal.lua" --img tests/colors --frames 1 2>&1)" in *"VRAM 0.3 MB"*) pass ;; *) fail "VRAM of palette images" ;; esac
-# - the palette mode keeps the old values
-printf -- '-- colors: palette\nprint(WHITE, RED, rgb(3, 0, 0), rgb(9, 1, 2, 3), TRANSPARENT)\ncls(RED) print(pget(0, 0), pget(-1, 0))\nrectf(0, 0, 9, 9, 64 + 12) print(pget(1, 1))\n' > "$T/pal.lua"
-if [ "$($R test "$T/pal.lua" --frames 1 2>/dev/null | tr '\t\n' ' |')" = "63 48 48 54 nil|48 0|12|" ]; then pass; else fail "palette colors"; fi
-# - cartridge versions: v6 (R64 ASM) and v5 (--source) for RGBA, v4 and v3 for palette; they round-trip
+# - cartridge versions: v6 (R64 ASM) and v5 (--source); they round-trip
 ver() { od -An -tu1 -j4 -N1 "$1" | tr -d ' '; }
 if $R build tests/colors.lua -o "$T/c6.r64" >/dev/null && [ "$(ver "$T/c6.r64")" = 6 ] &&
    $R test "$T/c6.r64" --frames 2 2>/dev/null | diff -q tests/colors.expected - >/dev/null; then pass; else fail "v6 cartridge (RGBA images, RLE32)"; fi
 if $R build tests/colors.lua --source -o "$T/c5.r64" >/dev/null && [ "$(ver "$T/c5.r64")" = 5 ] &&
    $R test "$T/c5.r64" --frames 2 2>/dev/null | diff -q tests/colors.expected - >/dev/null; then pass; else fail "v5 cartridge"; fi
 if $R dump "$T/c6.r64" | grep -q "SYS   rgb"; then pass; else fail "dump of a v6 cartridge"; fi
-if $R build "$T/colors_pal.lua" --img tests/colors -o "$T/c4.r64" >/dev/null && [ "$(ver "$T/c4.r64")" = 4 ] &&
-   $R build "$T/colors_pal.lua" --img tests/colors --source -o "$T/c3.r64" >/dev/null && [ "$(ver "$T/c3.r64")" = 3 ] &&
-   $R test "$T/colors_pal.lua" --img tests/colors --frames 2 > "$T/cp.txt" 2>/dev/null &&
-   $R test "$T/c4.r64" --frames 2 2>/dev/null | diff -q "$T/cp.txt" - >/dev/null && $R test "$T/c3.r64" --frames 2 2>/dev/null | diff -q "$T/cp.txt" - >/dev/null
-then pass; else fail "'-- colors: palette' builds v4 and v3 cartridges"; fi
+# - "-- colors:": rgba is the only mode; the old palette and unknown values give clear errors
+printf -- '-- colors: rgba\nprint(WHITE)\n' > "$T/rgbc.lua"
+if [ "$($R test "$T/rgbc.lua" --frames 1 2>/dev/null)" = "4294967295" ]; then pass; else fail "'-- colors: rgba' is accepted"; fi
+printf -- '-- colors: palette\nprint(1)\n' > "$T/palc.lua"
+case "$($R build "$T/palc.lua" -o "$T/palc.r64" 2>&1)" in *"line 1: palette colors are no longer supported (remove the '-- colors:' line)"*) pass ;; *) fail "'-- colors: palette' gives a clear error" ;; esac
 printf -- '-- colors: cmyk\nprint(1)\n' > "$T/badc.lua"
-case "$($R build "$T/badc.lua" -o "$T/badc.r64" 2>&1)" in *"line 1: invalid colors 'cmyk' (use palette or rgba)"*) pass ;; *) fail "invalid '-- colors:' value" ;; esac
-# - legacy regression: cartridges built before color v2 (v4 and v3) draw exactly the same image as then
-for c in 01_hello:A 05_dungeon:A 09_fortress:none 06_bounce-v3:A; do
-  g=${c%%:*}; p=${c#*:}; base=${g%-v3}; rom=tests/legacy/$g.r64
-  # extracted under its own name: the examples loop below builds $T/<example>.r64 and would overwrite it
-  [ -e "$rom" ] || { gunzip -c "$rom.gz" > "$T/legacy-$g.r64"; rom=$T/legacy-$g.r64; }
-  press=""; [ "$p" = A ] && press="--press A"
-  gunzip -c "tests/legacy/$base-$p-sw.png.gz" > "$T/$g-expected.png"
-  if $R test "$rom" --frames 150 $press --png "$T/$g-legacy.png" >/dev/null 2>&1 && cmp -s "$T/$g-expected.png" "$T/$g-legacy.png"
-  then pass; else fail "legacy cartridge $g draws a different image"; fi
-done
+case "$($R build "$T/badc.lua" -o "$T/badc.r64" 2>&1)" in *"line 1: invalid colors 'cmyk' (only rgba is supported)"*) pass ;; *) fail "invalid '-- colors:' value" ;; esac
+# - old cartridges (v2-v4, 64-color palette) are rejected with a clear message: a v6 one with its version byte set to 4
+if command -v node >/dev/null 2>&1; then
+  node -e "
+    const fs = require('fs'), b = fs.readFileSync('$T/c6.r64'); b[4] = 4;
+    let c = ~0; for (let i = 0; i < b.length - 4; i++) { c ^= b[i]; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; }
+    b.writeUInt32LE((~c) >>> 0, b.length - 4); fs.writeFileSync('$T/c4.r64', b);" 2>/dev/null
+  case "$($R test "$T/c4.r64" --frames 1 2>&1)" in *"old ROM version 4 (palette colors): it is no longer supported; rebuild it from its .lua"*) pass ;; *) fail "a v4 cartridge gives a clear error" ;; esac
+fi
 
 # 2. errors with clear messages (in English and with the line)
 while IFS= read -r line; do
@@ -231,14 +215,6 @@ if [ -x ./r64n ] && command -v node >/dev/null 2>&1 && ./r64n test tests/gpu.lua
     # renderer (perspective corrected every 16 pixels) and OpenGL (every pixel) pick another texel in ~1.2% of the screen
     limit=1; [ "$n" = 09_fortress ] && limit=2
     if node tests/compare.js "$T/$n-sw.png" "$T/$n-gl.png" $limit >/dev/null; then pass; else fail "OpenGL renderer differs from software: $n"; fi
-  done
-  # legacy cartridges look the same with OpenGL as with software
-  for c in 01_hello:A 05_dungeon:A 09_fortress:none 06_bounce-v3:A; do
-    g=${c%%:*}; p=${c#*:}; rom=tests/legacy/$g.r64; [ -e "$rom" ] || rom=$T/legacy-$g.r64
-    press=""; [ "$p" = A ] && press="--press A"
-    limit=1; [ "$g" = 09_fortress ] && limit=2
-    ./r64n test "$rom" --frames 150 $press --gpu --png "$T/$g-legacy-gl.png" >/dev/null 2>&1
-    if node tests/compare.js "$T/$g-expected.png" "$T/$g-legacy-gl.png" $limit >/dev/null; then pass; else fail "OpenGL renderer: legacy cartridge $g"; fi
   done
 else
   echo "(no OpenGL: skipping the OpenGL renderer tests)"

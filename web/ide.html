@@ -61,7 +61,6 @@
   .imgrow code { font-family: var(--mono); color: var(--fn); }
   .imgrow .grow { flex: 1; }
   .hint { background: var(--bg); padding: 8px; border-radius: 6px; font: 12px var(--mono); color: var(--dim); }
-  .sw { display: inline-block; width: 22px; height: 16px; border-radius: 2px; margin: 1px; font: 9px var(--mono); color: #000; text-align: center; line-height: 16px; }
   @media (max-width: 900px) {
     main { flex-direction: column-reverse; }
     aside { width: auto; max-width: none; max-height: 55%; border-left: 0; border-bottom: 1px solid var(--line); }
@@ -98,7 +97,7 @@
     <div id="images" class="pane">
       <div class="imgbar">
         <label class="btn">＋ Add PNG, GLB or WAV<input type="file" id="fImg" accept="image/png,image/*,.glb,.wav,audio/wav" multiple hidden></label>
-        <span class="dim">Images (PNG, with alpha), 3D models (.glb) and sounds (.wav) travel inside the ROM. Palette cartridges (-- colors: palette) convert images to the 64-color palette.</span>
+        <span class="dim">Images (PNG, with alpha), 3D models (.glb) and sounds (.wav) travel inside the ROM.</span>
       </div>
       <div id="imgList"></div>
       <div id="modList"></div>

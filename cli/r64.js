@@ -103,7 +103,7 @@ function main() {
         if (bytes.length > R64.ROM_MAX_BYTES) throw new Error(`the ROM is ${(bytes.length / 1048576).toFixed(1)} MB; the maximum is ${R64.ROM_MAX_BYTES / 1048576} MB`);
         const dst = out || src.replace(/\.lua$/, '') + '.r64';
         fs.writeFileSync(dst, bytes);
-        console.log(`OK  ${dst}  "${rom.title}"  ${bytes.length} bytes, ${rom.w}x${rom.h} at ${rom.fps} fps, ${rom.colors === 'rgba' ? 'RGBA' : 'palette'} colors` +
+        console.log(`OK  ${dst}  "${rom.title}"  ${bytes.length} bytes, ${rom.w}x${rom.h} at ${rom.fps} fps` +
           (rom.images.length ? `, images: ${rom.images.map(i => `${i.name} (${i.w}x${i.h})`).join(', ')}` : '') +
           (rom.models.length ? `, models: ${rom.models.map(m => `${m.name} (${m.nt} triangles${m.frames > 1 ? `, ${m.frames} frames` : ''}${m.uv ? ', textured' : ''})`).join(', ')}` : '') +
           (rom.sounds.length ? `, sounds: ${rom.sounds.map(s => `${s.name} (${R64.soundSeconds(s).toFixed(2)} s, ${s.rate} Hz, ${s.bits} bits)`).join(', ')}` : ''));
