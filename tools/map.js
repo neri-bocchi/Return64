@@ -25,8 +25,10 @@
 //   scale      map units per meter (default 32: the player is 56 units tall, 1.75 m)
 //   light      minimum light on the whole map, as in Quake (default 10)
 //   levels     number of light levels (default 8)
+//   levelgamma spacing of the levels: above 1 puts more of them in the dark range (default 1, evenly spaced)
 //   zone       size of the zones in units (default 256)
 //   lightstep  light grid in texels (default 16)
+//   probe      spacing of the light probes in units (default 64): lib/bsp.lua world:lightAt() reads them
 // Special textures: "clip" (collides but is neither drawn nor hides anything), "skip" (hides but is not drawn)
 // and the ones that start with "*" (glow on their own, like Quake's lava).
 //
@@ -214,6 +216,8 @@ function compile(text, opts = {}) {
   const scale = Number(K.scale) || 32;
   const minLight = K.light !== undefined ? Number(K.light) : 10;
   const NLEV = Math.max(2, Math.min(32, Number(K.levels) || 8));
+  // levelgamma > 1 puts more levels in the dark range, where the eye notices the steps most (1 = evenly spaced)
+  const LGAMMA = Math.max(0.25, Math.min(4, Number(K.levelgamma) || 1));
   const ZONE = Number(K.zone) || 256;
   const LSTEP = Number(K.lightstep) || 16;
   const SAMPLES = opts.samples || 400;
@@ -486,7 +490,8 @@ function compile(text, opts = {}) {
   const styles = new Map();                // style id -> pattern (only the ones the map uses)
   let nextStyle = 32;
   const customStyle = new Map();
-  const lights = points.filter(e => /^light/.test(e.keys.classname)).map(e => {
+  const lightEnts = points.filter(e => /^light/.test(e.keys.classname));
+  const lights = lightEnts.map(e => {
     const k = e.keys;
     let color = [1, 1, 1];
     if (k._color !== undefined) {
@@ -555,7 +560,7 @@ function compile(text, opts = {}) {
   });
   let triTotal = 0;
   const levels = [];
-  for (let i = 0; i < NLEV; i++) levels.push(+((i + 1) / NLEV).toFixed(3));
+  for (let i = 0; i < NLEV; i++) levels.push(+Math.pow((i + 1) / NLEV, LGAMMA).toFixed(3));
   // when going to the console: Quake's (x, y, z) (z up) -> (x, z, y) (y up, left-handed)
   const conv = (p) => [p[0], p[2], p[1]];
   for (const c of faces) {
@@ -609,7 +614,7 @@ function compile(text, opts = {}) {
         for (const st in acc.a) { const v = Math.max(...acc.a[st]); if (v > bestV) { bestV = v; bestSt = Number(st); } }
         if (top > 0 && bestV / top >= 0.35) { style = bestSt; f = bestV / top < 0.75 ? 0.5 : 1; }
       }
-      return { z: zoneOf[ih], level: Math.max(0, Math.min(NLEV - 1, Math.round(k * NLEV) - 1)), tint, style, f };
+      return { z: zoneOf[ih], level: Math.max(0, Math.min(NLEV - 1, Math.round(Math.pow(k, 1 / LGAMMA) * NLEV) - 1)), tint, style, f };
     };
     const emit = (w, d, ts, tt) => {
       const uvOf = (p) => {
@@ -658,6 +663,42 @@ function compile(text, opts = {}) {
   }
   if (meshList.length > 400) warnings.push(`the map needs ${meshList.length} meshes (the console allows 512): consider raising "zone" or lowering "levels"`);
 
+  // ---------- 7. light probes: the light (color and animated styles) on a grid every PROBE units, so that
+  // objects can take the light of the place where they are (like Quake samples the light under its models)
+  const PROBE = Number(K.probe) || 64;
+  function lightPoint(p, acc) {
+    acc.s[0] += minLight; acc.s[1] += minLight; acc.s[2] += minLight;
+    for (const L of lights) {
+      const d = sub(L.p, p), dist = len(d);
+      const contrib = dist < 1 ? L.v : (L.v - dist) * 0.75;   // no surface: the average of the angle factor
+      if (contrib <= 0 || (dist >= 1 && hits(root, p, L.p))) continue;
+      let t = acc.s;
+      if (L.style) { t = acc.a[L.style]; if (!t) t = acc.a[L.style] = [0, 0, 0]; }
+      t[0] += contrib * L.color[0]; t[1] += contrib * L.color[1]; t[2] += contrib * L.color[2];
+    }
+  }
+  const insideLeaves = leaves.filter(h => h.inside);
+  const pmin = [0, 1, 2].map(k => Math.floor(Math.min(...insideLeaves.map(h => h.min[k])) / PROBE) * PROBE);
+  const pmax = [0, 1, 2].map(k => Math.ceil(Math.max(...insideLeaves.map(h => h.max[k])) / PROBE) * PROBE);
+  // grid in console axes: X = map x, Y = map z (up), Z = map y
+  const cmin = conv(pmin), cmax = conv(pmax);
+  const pn = [0, 1, 2].map(k => Math.round((cmax[k] - cmin[k]) / PROBE) + 1);
+  const probeS = [], probeA = [];
+  let probeCount = 0;
+  for (let iz = 0; iz < pn[2]; iz++) for (let iy = 0; iy < pn[1]; iy++) for (let ix = 0; ix < pn[0]; ix++) {
+    const c = [cmin[0] + ix * PROBE, cmin[1] + iy * PROBE, cmin[2] + iz * PROBE];
+    const q = [c[0], c[2], c[1]];                       // back to map axes
+    if (!leaves[leafOf(q)].inside) { probeS.push(-1, 0, 0); continue; }
+    const acc = { s: [0, 0, 0], a: {} };
+    lightPoint(q, acc);
+    probeS.push(...acc.s.map(Math.round));
+    // the animated style that gives the most light at this point, if any
+    let bestSt = 0, bestV = 0;
+    for (const st in acc.a) { const v = Math.max(...acc.a[st]); if (v > bestV) { bestV = v; bestSt = Number(st); } }
+    if (bestSt && bestV >= 1) probeA.push(probeS.length / 3, bestSt, ...acc.a[bestSt].map(Math.round));
+    probeCount++;
+  }
+
   // ---------- output
   const leafZone = leaves.map((h, i) => h.inside ? zoneOf[i] + 1 : 0);
   const nodesOut = [];
@@ -683,6 +724,9 @@ function compile(text, opts = {}) {
   const entOut = points.map(e => {
     const o = conv(origin(e));
     const r = { class: e.keys.classname, x: o[0], y: o[1], z: o[2] };
+    // lights also say which tinted atlas has their color and which animated style they use (for halos)
+    const L = lights[lightEnts.indexOf(e)];
+    if (L) { r.tint = nearestTint(L.color) + 1; r.lstyle = L.style; }
     for (const [k, v] of Object.entries(e.keys)) if (k !== 'classname' && k !== 'origin') r[k] = v;
     return r;
   });
@@ -694,7 +738,10 @@ function compile(text, opts = {}) {
   const luaStr = (s) => '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n') + '"';
   let s = `-- Generated by tools/map.js: do not edit by hand (it is regenerated from the .map)\n`;
   s += `return {\n`;
-  s += `scale = ${scale}, atlas = ${luaStr(K.atlas || 'textures')}, aw = ${aw}, ah = ${ah},\n`;
+  s += `scale = ${scale}, atlas = ${luaStr(K.atlas || 'textures')}, aw = ${aw}, ah = ${ah}, cw = ${cw}, ch = ${ch},\n`;
+  s += `cells = {${names.map(luaStr).join(', ')}},\n`;
+  s += `probes = {x = ${cmin[0]}, y = ${cmin[1]}, z = ${cmin[2]}, step = ${PROBE}, nx = ${pn[0]}, ny = ${pn[1]}, nz = ${pn[2]},\n` +
+    `  s = {${probeS.join(',')}},\n  a = {${probeA.join(',')}}},\n`;
   s += `levels = {${levels.join(',')}},\n`;
   s += `nodes = {${list(nodesOut)}},\n`;
   s += `leaves = {${leafZone.join(',')}},\n`;
@@ -716,7 +763,7 @@ function compile(text, opts = {}) {
   const info = {
     brushes: brushes.length, faces: faces.length, nodes: nodes.length, leaves: leaves.length,
     zones: zones.length, pvs: +pvsAvg.toFixed(1), meshes: meshList.length, triangles: triTotal, lights: lights.length,
-    tints: tints.length, styles: styles.size,
+    tints: tints.length, styles: styles.size, probes: probeCount,
   };
   // tinted copies of the atlas: each texel multiplied by the light color (alpha unchanged)
   const images = [];
@@ -759,7 +806,7 @@ if (require.main === module) {
     const i = r.info;
     console.log(`OK  ${path.relative(process.cwd(), out)}  ${i.brushes} brushes, ${i.faces} faces, ${i.nodes} nodes, ${i.leaves} leaves, ` +
       `${i.zones} zones (PVS ${i.pvs} on average), ${i.meshes} meshes, ${i.triangles} triangles, ${i.lights} lights ` +
-      `(${i.tints} tints, ${i.styles} animated styles), ` +
+      `(${i.tints} tints, ${i.styles} animated styles), ${i.probes} light probes, ` +
       `${(r.lua.length / 1024).toFixed(0)} KB, ${Date.now() - t0} ms`);
   } catch (e) {
     console.error('ERROR: ' + e.message);

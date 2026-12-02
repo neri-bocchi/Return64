@@ -327,42 +327,56 @@ function bounceFont() {
   L.save(path.join(EX, '06_bounce', 'letters.png'));
 }
 
-// ---------- 09_fortress: atlas of 8 textures of 32x32 (4 columns x 2 rows) for tools/map.js ----------
-// stone, brick, tile, wood, moss, metal, *lava, rune (the names go in "textures" of the .map)
+// ---------- 09_fortress: atlas of 64x64 cells (4 columns x 3 rows) for tools/map.js: 8 textures and a glow ----------
+// stone, brick, tile, wood, moss, metal, *lava, rune, glow (the names go in "textures" of the .map).
+// 64 pixels per cell and faces at scale 0.5 in the .map: 64 texels per meter.
 function fortress() {
-  const L = new Canvas(128, 64);
+  const S = 64;
+  const L = new Canvas(S * 4, S * 3);   // 4 x 3 cells: the last row only has the glow
   seed = 29;
-  const cell = (n) => [(n % 4) * 32, Math.floor(n / 4) * 32];
-  const noise = (o, p, k, cols) => { for (let i = 0; i < k; i++) L.set(o + rnd() * 32, p + rnd() * 32, cols[Math.floor(rnd() * cols.length)]); };
+  const cell = (n) => [(n % 4) * S, Math.floor(n / 4) * S];
+  const shade = (c, k) => c.map(v => Math.max(0, Math.min(255, Math.round(v * k))));
+  const grain = (c, a) => shade(c, 1 + (rnd() - 0.5) * a);   // per-pixel variation
+  // a block with bevel: light top/left edge, dark bottom/right edge, grain inside
+  const block = (x0, y0, x1, y1, base, a, spots) => {
+    for (let y = y0 + 1; y < y1; y++) for (let x = x0 + 1; x < x1; x++) {
+      let c;
+      if (y === y0 + 1 || x === x0 + 1) c = shade(base, 1.35);
+      else if (y === y0 + 2 || x === x0 + 2) c = shade(base, 1.15);
+      else if (y === y1 - 1 || x === x1 - 1) c = shade(base, 0.6);
+      else c = rnd() < spots ? shade(base, 0.7) : grain(base, a);
+      L.set(x, y, c);
+    }
+  };
+  const mortar = (o, p, c) => { for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) L.set(o + x, p + y, grain(c, 0.3)); };
   // 0 stone: large irregular blocks, light colored (the baked lighting darkens them)
   {
     const [o, p] = cell(0);
-    L.rect(o, p, 32, 32, [85, 85, 85]);
-    const rows = [0, 10, 21, 32];
+    mortar(o, p, [80, 80, 78]);
+    const rows = [0, 20, 42, 64];
     for (let f = 0; f < 3; f++) {
-      const cuts = f === 1 ? [0, 12, 26, 32] : [0, 18, 32];
+      const cuts = f === 1 ? [0, 24, 52, 64] : f === 0 ? [0, 36, 64] : [0, 14, 44, 64];
       for (let k = 0; k + 1 < cuts.length; k++) {
-        const x0 = o + cuts[k], x1 = o + cuts[k + 1], y0 = p + rows[f], y1 = p + rows[f + 1];
-        const base = rnd() < 0.5 ? [170, 170, 170] : [170, 170, 85];
-        for (let y = y0 + 1; y < y1; y++) for (let x = x0 + 1; x < x1; x++) {
-          let c = base;
-          if (y === y0 + 1 || x === x0 + 1) c = [255, 255, 170];
-          else if (y === y1 - 1 || x === x1 - 1) c = [85, 85, 85];
-          else if (rnd() < 0.1) c = [85, 85, 85];
-          L.set(x, y, c);
-        }
+        const base = rnd() < 0.5 ? [165, 165, 160] : [168, 162, 120];
+        block(o + cuts[k], p + rows[f], o + cuts[k + 1], p + rows[f + 1], base, 0.22, 0.06);
       }
     }
+    // a few cracks
+    for (let i = 0; i < 3; i++) {
+      let x = o + 6 + rnd() * 52, y = p + 6 + rnd() * 52;
+      for (let j = 0; j < 9; j++) { L.set(x, y, [70, 70, 68]); x += rnd() < 0.5 ? 1 : 0; y += 1; }
+    }
   }
-  // 1 brick: 8 pixel courses with a joint
+  // 1 brick: 16 pixel courses with a joint
   {
     const [o, p] = cell(1);
-    L.rect(o, p, 32, 32, [85, 85, 85]);
+    mortar(o, p, [90, 84, 80]);
     for (let f = 0; f < 4; f++) for (let k = -1; k < 2; k++) {
-      const x0 = o + k * 16 + (f % 2 ? 8 : 0), y0 = p + f * 8;
-      const base = rnd() < 0.3 ? [170, 85, 0] : [170, 85, 85];
-      for (let y = y0 + 1; y < y0 + 8; y++) for (let x = Math.max(o, x0 + 1); x < Math.min(o + 32, x0 + 16); x++) {
-        L.set(x, y, y === y0 + 1 ? [255, 170, 170] : y === y0 + 7 ? [85, 0, 0] : rnd() < 0.15 ? [170, 85, 0] : base);
+      const x0 = o + k * 32 + (f % 2 ? 16 : 0), y0 = p + f * 16;
+      const base = rnd() < 0.3 ? [168, 88, 30] : [165, 82, 78];
+      for (let y = y0 + 1; y < y0 + 16; y++) for (let x = Math.max(o, x0 + 1); x < Math.min(o + S, x0 + 31); x++) {
+        const c = y <= y0 + 2 ? shade(base, 1.4) : y >= y0 + 14 ? shade(base, 0.55) : x === x0 + 30 ? shade(base, 0.7) : rnd() < 0.08 ? shade(base, 0.75) : grain(base, 0.25);
+        L.set(x, y, c);
       }
     }
   }
@@ -370,62 +384,85 @@ function fortress() {
   {
     const [o, p] = cell(2);
     for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) {
-      const x0 = o + i * 16, y0 = p + j * 16, base = (i + j) % 2 ? [170, 170, 170] : [170, 170, 85];
-      L.rect(x0, y0, 16, 16, base);
-      L.rect(x0, y0, 16, 1, [255, 255, 255]); L.rect(x0, y0, 1, 16, [255, 255, 255]);
-      L.rect(x0, y0 + 15, 16, 1, [85, 85, 85]); L.rect(x0 + 15, y0, 1, 16, [85, 85, 85]);
+      const base = (i + j) % 2 ? [168, 168, 165] : [170, 165, 120];
+      block(o + i * 32 - 1, p + j * 32 - 1, o + i * 32 + 32, p + j * 32 + 32, base, 0.12, 0.04);
     }
-    for (let i = 0; i < 40; i++) L.set(o + rnd() * 32, p + rnd() * 32, [85, 85, 85]);
+    for (let i = 0; i < 60; i++) L.set(o + rnd() * S, p + rnd() * S, [95, 95, 90]);
   }
   // 3 wood: vertical planks with grain
   {
     const [o, p] = cell(3);
-    L.rect(o, p, 32, 32, [170, 85, 0]);
-    for (let x = 0; x < 32; x += 8) {
-      L.rect(o + x, p, 1, 32, [85, 0, 0]);
-      for (let y = 0; y < 32; y++) if (rnd() < 0.35) L.set(o + x + 2 + Math.floor(rnd() * 5), p + y, [255, 170, 85]);
+    for (let x = 0; x < S; x += 16) {
+      const base = shade([165, 90, 30], 0.9 + rnd() * 0.2), ph = rnd() * 6;
+      for (let y = 0; y < S; y++) for (let i = 0; i < 16; i++) {
+        const v = Math.sin((i + Math.sin(y * 0.15 + ph) * 2.5) * 1.3);
+        let c = shade(base, 1 + v * 0.12 + (rnd() - 0.5) * 0.1);
+        if (i === 0) c = [70, 25, 5]; else if (i === 1) c = shade(base, 1.25); else if (i === 15) c = shade(base, 0.7);
+        L.set(o + x + i, p + y, c);
+      }
+      L.set(o + x + 3, p + 4, [70, 25, 5]); L.set(o + x + 12, p + 4, [70, 25, 5]);
+      L.set(o + x + 3, p + 59, [70, 25, 5]); L.set(o + x + 12, p + 59, [70, 25, 5]);
     }
-    for (const [x, y] of [[3, 6], [12, 22], [27, 13]]) L.circle(o + x, p + y, 1, [85, 0, 0]);
+    for (const [x, y] of [[6, 12], [24, 44], [54, 26]]) { L.circle(o + x, p + y, 2, [90, 35, 5]); L.set(o + x, p + y, [60, 20, 0]); }
   }
   // 4 moss: dark stone with moss hanging from the top
   {
     const [o, p] = cell(4);
-    L.rect(o, p, 32, 32, [85, 85, 85]);
+    mortar(o, p, [70, 72, 70]);
     for (let f = 0; f < 4; f++) for (let k = -1; k < 2; k++) {
-      const x0 = o + k * 16 + (f % 2 ? 8 : 0), y0 = p + f * 8;
-      for (let y = y0 + 1; y < y0 + 8; y++) for (let x = Math.max(o, x0 + 1); x < Math.min(o + 32, x0 + 16); x++) L.set(x, y, rnd() < 0.2 ? [85, 85, 85] : [170, 170, 170]);
+      const x0 = o + k * 32 + (f % 2 ? 16 : 0), y0 = p + f * 16;
+      block(Math.max(o - 1, x0), y0, Math.min(o + S, x0 + 32), y0 + 16, [150, 155, 150], 0.25, 0.1);
     }
-    for (let i = 0; i < 160; i++) {
-      const x = o + rnd() * 32, y = p + Math.pow(rnd(), 1.8) * 32;
-      L.set(x, y, rnd() < 0.5 ? [0, 170, 0] : [85, 170, 0]);
+    for (let i = 0; i < 700; i++) {
+      const x = o + rnd() * S, y = p + Math.pow(rnd(), 1.8) * S;
+      L.set(x, y, grain(rnd() < 0.5 ? [30, 150, 20] : [90, 165, 30], 0.4));
     }
   }
   // 5 metal: plate with rivets
   {
     const [o, p] = cell(5);
-    L.rect(o, p, 32, 32, [85, 170, 170]);
-    L.rect(o, p, 32, 1, [170, 255, 255]); L.rect(o, p, 1, 32, [170, 255, 255]);
-    L.rect(o, p + 31, 32, 1, [0, 85, 85]); L.rect(o + 31, p, 1, 32, [0, 85, 85]);
-    L.rect(o, p + 15, 32, 2, [0, 85, 85]);
-    for (const [x, y] of [[4, 4], [27, 4], [4, 11], [27, 11], [4, 20], [27, 20], [4, 27], [27, 27]]) { L.set(o + x, p + y, [255, 255, 255]); L.set(o + x + 1, p + y + 1, [0, 85, 85]); }
-    noise(o, p, 30, [[85, 170, 170], [0, 85, 85]]);
+    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) L.set(o + x, p + y, shade([85, 165, 165], 0.95 + 0.08 * Math.sin(x * 0.7 + y * 0.05) + (rnd() - 0.5) * 0.08));
+    L.rect(o, p, S, 2, [170, 250, 250]); L.rect(o, p, 2, S, [170, 250, 250]);
+    L.rect(o, p + 62, S, 2, [0, 80, 85]); L.rect(o + 62, p, 2, S, [0, 80, 85]);
+    L.rect(o, p + 30, S, 2, [0, 80, 85]); L.rect(o, p + 32, S, 1, [150, 230, 230]);
+    for (const y of [8, 22, 40, 54]) for (const x of [8, 55]) {
+      L.circle(o + x, p + y, 2, [60, 130, 135]); L.set(o + x - 1, p + y - 1, [255, 255, 255]); L.set(o + x, p + y - 1, [210, 255, 255]);
+      L.set(o + x + 1, p + y + 2, [0, 70, 75]); L.set(o + x + 2, p + y + 1, [0, 70, 75]);
+    }
+    for (let i = 0; i < 40; i++) { const x = o + rnd() * S, y = p + rnd() * S; L.line(x, y, x + 3, y, [60, 130, 135]); }
   }
   // 6 lava: glows by itself (in the map it starts with *)
   {
     const [o, p] = cell(6);
-    for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
-      const v = Math.sin(x * 0.4 + Math.sin(y * 0.3) * 2) + Math.sin(y * 0.35 + Math.sin(x * 0.25) * 2);
-      L.set(o + x, p + y, v > 1.1 ? [255, 255, 85] : v > 0.2 ? [255, 170, 0] : v > -0.8 ? [255, 85, 0] : [170, 0, 0]);
+    const k = 2 * Math.PI / S;   // periodic, so it repeats without seams
+    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+      const v = Math.sin(x * k * 2 + Math.sin(y * k * 2) * 2) + Math.sin(y * k * 3 + Math.sin(x * k * 2) * 2);
+      const c = v > 1.2 ? [255, 250, 140] : v > 0.7 ? [255, 210, 40] : v > 0.1 ? [255, 150, 0] : v > -0.6 ? [240, 80, 0] : v > -1.2 ? [190, 30, 0] : [130, 10, 0];
+      L.set(o + x, p + y, grain(c, 0.08));
     }
   }
   // 7 rune: stone with a glowing carved symbol
   {
     const [o, p] = cell(7);
-    L.rect(o, p, 32, 32, [85, 85, 170]);
-    noise(o, p, 60, [[85, 85, 85], [0, 0, 85]]);
-    const v = [0, 170, 255];
-    L.line(o + 16, p + 4, o + 16, p + 28, v); L.line(o + 16, p + 8, o + 8, p + 16, v); L.line(o + 16, p + 8, o + 24, p + 16, v);
-    L.line(o + 8, p + 16, o + 16, p + 24, v); L.line(o + 24, p + 16, o + 16, p + 24, v);
+    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) L.set(o + x, p + y, rnd() < 0.12 ? [40, 40, 90] : grain([85, 85, 165], 0.25));
+    const lines = [[32, 8, 32, 56], [32, 16, 16, 32], [32, 16, 48, 32], [16, 32, 32, 48], [48, 32, 32, 48]];
+    for (const [x0, y0, x1, y1] of lines) for (let d = -2; d <= 2; d++) {   // soft glow around the carving
+      const c = Math.abs(d) === 2 ? [40, 110, 200] : Math.abs(d) === 1 ? [60, 190, 255] : [200, 245, 255];
+      L.line(o + x0 + d, p + y0, o + x1 + d, p + y1, c);
+    }
+    for (const [x0, y0, x1, y1] of lines) L.line(o + x0, p + y0, o + x1, p + y1, [200, 245, 255]);
+  }
+  // 8 glow: white radial gradient with alpha, for the light halos (tools/map.js tints it with each light color)
+  {
+    const [o, p] = cell(8);
+    const h = S / 2;
+    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+      const r = Math.hypot(x - h + 0.5, y - h + 0.5) / h;
+      if (r >= 1) continue;
+      const k = Math.pow(1 - r, 1.6);
+      const i = ((p + y) * L.w + o + x) * 4;
+      L.d[i] = 255; L.d[i + 1] = 255; L.d[i + 2] = Math.round(200 + 55 * k); L.d[i + 3] = Math.round(255 * k);
+    }
   }
   L.save(path.join(EX, '09_fortress', 'textures.png'));
 }

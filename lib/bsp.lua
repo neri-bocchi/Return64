@@ -39,7 +39,13 @@
 --   world:move(b, vx, vz, [jump], [dt])   one physics step: accelerates towards the velocity (vx, vz) in m/s,
 --                                   with gravity, friction, steps up to half a meter, slopes and jumping
 --   world:entities([class])         the map entities (lights, items...), with x, y, z in meters
---                                   and yaw in radians (from the "angle" key)
+--                                   and yaw in radians (from the "angle" key); lights also carry tint
+--                                   (their tinted atlas) and lstyle (their animated style)
+--   world:lightAt(x, y, z)          the baked light at a point (r, g, b from 0 to 1), animated lights included
+--   world:style(id)                 current value of an animated light style (1 = normal)
+--   world:glow(x, y, z, size, tint) draws a light halo with the color of a tint (needs a "glow" atlas cell)
+--   world:surfaces(tex)             tops of the brushes with a special texture, e.g. the lava
+--   world:zoneDrawn(z)              true if zone z was drawn by the last world:draw (to skip unseen effects)
 --   bsp.config{gravity = 25, ...}   changes the physics (see PHYS, below)
 
 local bsp = {}
@@ -78,6 +84,17 @@ function bsp.load(d, op)
   for i, name in ipairs(d.tints or {d.atlas}) do
     m.tints[i] = image(name)
     if not m.tints[i] then error("bsp.load: missing image '" .. name .. "' (run tools/map.js again)", 2) end
+  end
+  -- the atlas cells, so that billboards can use them (the "glow" cell draws the light halos)
+  m.cells = {}
+  for i, name in ipairs(d.cells or {}) do m.cells[name] = i end
+  for i = 1, #m.tints do grid(m.tints[i], d.cw or 32, d.ch or d.cw or 32) end
+  -- light probes: light (color and animated style) on a grid, in meters
+  local P = d.probes
+  if P then
+    local a = {}
+    for i = 1, #P.a, 5 do a[P.a[i]] = {P.a[i + 1], P.a[i + 2], P.a[i + 3], P.a[i + 4]} end
+    m.probes = {x = P.x * s, y = P.y * s, z = P.z * s, step = P.step * s, nx = P.nx, ny = P.ny, nz = P.nz, s = P.s, a = a}
   end
   -- animated light styles: brightness per step, 10 steps per second (a = 0, m = 1, z = 2)
   m.styles, m.styleNow = {}, {}
@@ -147,6 +164,67 @@ function bsp.load(d, op)
   return m
 end
 
+-- true if zone z was drawn by the last world:draw (it is in view): to skip effects nobody can see
+function World:zoneDrawn(z)
+  local zn = self.zones[z]
+  return zn ~= nil and zn.seen == self.frame
+end
+
+-- current value of an animated light style (1 = normal brightness, 0 = dark, 2 = double); 1 if it does not exist
+function World:style(id)
+  local v = self.styles[id]
+  if not v then return 1 end
+  return v[floor(time() * 10) % #v + 1]
+end
+
+-- light at a point, as multipliers of each channel from 0 to 1 (the same scale the walls use): r, g, b.
+-- It blends the 8 nearest probes, skips the ones inside walls and includes the animated lights.
+-- Without probes (or outside the map) it returns 1, 1, 1.
+function World:lightAt(x, y, z)
+  local P = self.probes
+  if not P then return 1, 1, 1 end
+  local fx, fy, fz = (x - P.x) / P.step, (y - P.y) / P.step, (z - P.z) / P.step
+  local ix, iy, iz = floor(fx), floor(fy), floor(fz)
+  fx, fy, fz = fx - ix, fy - iy, fz - iz
+  local S, A, nx, ny, nz = P.s, P.a, P.nx, P.ny, P.nz
+  local r, g, b, wsum = 0, 0, 0, 0
+  for k = 0, 7 do
+    local dx, dy, dz = k % 2, (k // 2) % 2, k // 4
+    local px, py, pz = ix + dx, iy + dy, iz + dz
+    if px >= 0 and py >= 0 and pz >= 0 and px < nx and py < ny and pz < nz then
+      local idx = (pz * ny + py) * nx + px
+      local j = idx * 3 + 1
+      if S[j] >= 0 then
+        local w = (dx == 1 and fx or 1 - fx) * (dy == 1 and fy or 1 - fy) * (dz == 1 and fz or 1 - fz)
+        local pr, pg, pb = S[j], S[j + 1], S[j + 2]
+        local an = A[idx]
+        if an then local v = self:style(an[1]); pr, pg, pb = pr + an[2] * v, pg + an[3] * v, pb + an[4] * v end
+        r, g, b, wsum = r + pr * w, g + pg * w, b + pb * w, wsum + w
+      end
+    end
+  end
+  if wsum <= 0 then return 1, 1, 1 end
+  local k = 1 / (wsum * 200)
+  return min(1, r * k), min(1, g * k), min(1, b * k)
+end
+
+-- draws a light halo: the "glow" cell of the atlas tinted with the color of tint number "tint"
+-- (light entities carry it in e.tint) as a billboard of "size" meters. Draw them after the world, far to near.
+function World:glow(x, y, z, size, tint)
+  local cell = self.cells.glow
+  if not cell then return end
+  glTile(self.tints[tint or 1] or self.tints[1], cell, x, y, z, size)
+end
+
+-- the top of every brush whose special texture is "tex" (for example "*lava"): {x0, y0, z0, x1, y1, z1} in meters
+function World:surfaces(tex)
+  local r = {}
+  for _, B in ipairs(self.brushes) do
+    if B.tex == tex then r[#r + 1] = {B[1], B[5], B[3], B[4], B[5], B[6]} end
+  end
+  return r
+end
+
 function World:entities(class)
   local r = {}
   for _, e in ipairs(self.ents) do if not class or e.class == class then r[#r + 1] = e end end
@@ -209,6 +287,9 @@ function World:draw(ex, ey, ez, tx, ty, tz)
     end
     if ok then np = np + 1; pass[np] = zn end
   end
+  -- remember which zones were drawn, for world:zoneDrawn()
+  self.frame = (self.frame or 0) + 1
+  for i = 1, np do pass[i].seen = self.frame end
   -- value of each animated style right now
   local now = self.styleNow
   local step = floor(time() * 10)

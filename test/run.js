@@ -798,14 +798,19 @@ local fr, nx, ny, nz = w:trace(8, 1, 8, 8, -3, 8)
 print(string.format("%.3f %d %d %d", fr, nx, ny, nz), w:visible(2, 1, 2, 14, 5, 14), w:visible(8, 1, 8, 8, -3, 8))
 glCam(8, 1.5, 8, 9, 1.5, 8)
 local zones, meshes = w:draw(8, 1.5, 8, 9, 1.5, 8)
-print(zones > 0, meshes > 0)`;
+print(zones > 0, meshes > 0)
+-- light probes: bright under the lamp (center of the room, high), the same white on all channels; 1,1,1 outside
+local r, g, b = w:lightAt(8, 4, 8)
+local r2 = w:lightAt(1, 0.5, 1)
+print(r > 0.5 and r == g and g == b, r2 < r, w:lightAt(100, 100, 100))
+print(w:zoneDrawn(w:zone(8, 1.5, 8)), w:zoneDrawn(999), w:style(7), #w:surfaces("*lava"))`;
     const logs = [];
     const rom = R64.decodeROM(R64.encodeROM(R64.compile(src, { libs, images })));
     const mq = new R64.Machine({ onLog: s => logs.push(s), onError: () => {} });
     mq.load(rom);
     if (mq.error) throw mq.error;
     // floor at y = 0 and the body is 1.75 tall: its center ends up at 0.875; the wall is at x = 16 and the body is 1 wide
-    eq(logs, ['0.88\ttrue\ttrue\t0', '15.50', '0.249 0 1 0\ttrue\tfalse', 'true\ttrue']);
+    eq(logs, ['0.88\ttrue\ttrue\t0', '15.50', '0.249 0 1 0\ttrue\tfalse', 'true\ttrue', 'true\ttrue\t1\t1\t1', 'true\tfalse\t1\t0']);
   });
 }
 
