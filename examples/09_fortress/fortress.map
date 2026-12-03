@@ -8,8 +8,6 @@
 "lightstep" "32"
 "columns" "4"
 "light" "12"
-"levels" "12"
-"levelgamma" "1.6"
 // brush 0
 {
 ( 0 0 384 ) ( 1024 -64 384 ) ( 0 -64 384 ) stone 0 0 0 0.5 0.5

@@ -66,6 +66,8 @@ Open it with <code>npm run serve</code>: <code>http://localhost:8064/test/web/gl
     tests.push({ name: 'alpha', rom: R64.encodeROM(R64.compile(src, { images })), buttons: 0 });
     const smooth = await (await fetch('../smooth.lua')).text();
     tests.push({ name: 'smooth', rom: R64.encodeROM(R64.compile(smooth, { images: [await png('../smooth/checker.png', 'checker')] })), buttons: 0 });
+    const vlight = await (await fetch('../vlight.lua')).text();
+    tests.push({ name: 'vlight', rom: R64.encodeROM(R64.compile(vlight, { images: [await png('../vlight/checker.png', 'checker')] })), buttons: 0 });
   } catch (e) { /* not served */ }
   for (const t of tests) {
     if (only && t.name !== only) continue;

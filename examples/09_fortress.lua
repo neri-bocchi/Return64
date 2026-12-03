@@ -10,7 +10,8 @@
 -- Up/down: walk. Left/right: turn (with B held: strafe). A: jump.
 -- X / Y: look up / down. Collect the 4 runes; the lava burns.
 --
--- Lights: the map's lights have colors and some flicker (baked by tools/map.js). The runes take the light of
+-- Lights: the map's lights have colors and some flicker, baked by tools/map.js at the vertices of the walls
+-- (the console blends that light across each triangle, so it has no steps). The runes take the light of
 -- the place where they are (world:lightAt), and the transparent effects go last, from far to near: halos
 -- around the lights, soft shadows under the runes and embers rising from the lava.
 

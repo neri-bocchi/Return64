@@ -25,7 +25,10 @@ typedef struct GpuHw {
   void (*cls)(struct Gpu *g, uint32_t c);
   void (*flush2d)(struct Gpu *g);                 /* composites the 2D layer over the image and clears it */
   /* sn: smooth normals of the corners (9 per triangle, model space) when glSmooth is on, else NULL */
-  void (*tris)(struct Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors, const float *sn);
+  /* light: vertex light of a glMkMesh mesh (9 bytes per triangle, q / 127.5 = 0..2), times lk; NULL = none.
+   * anim: its animated part (the same) or NULL; with it the light is light + anim * lk */
+  void (*tris)(struct Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors, const float *sn,
+               const uint8_t *light, const uint8_t *anim, float lk);
   void (*line3)(struct Gpu *g, const float *a, const float *b, uint32_t c);     /* in model coordinates */
   /* rectangle in pixels already computed by the console, at depth vz, with fog ft */
   void (*billboard)(struct Gpu *g, const GpuImage *im, int rx, int ry, int rw, int rh, int x0, int y0, int x1, int y1, float vz, float ft);
@@ -117,6 +120,12 @@ void gpu_draw(Gpu *g, const float *t, const float *uv, int n, uint32_t c, const 
 /* smooth normals of the corners of a mesh (9 floats per triangle, malloc): the face normals of the triangles that
  * share each corner's position, if they differ by less than 60 degrees from its own (sharper edges stay hard) */
 float *gpu_smooth_normals(const float *t, int n);
+/* mesh with vertex light (baked light, glMkMesh with a light table): light has r, g, b of each corner (9 bytes per
+ * triangle, value = q / 127.5, 0..2) and k multiplies it; with anim (its animated part, the same format) the light is
+ * light + anim * k. glLit, glLight, glAmbient and glSmooth do not apply; fog does.
+ * Per channel: v = min(255, base * L); v += (fog - v) * ft */
+void gpu_draw_lit(Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors, const uint8_t *light,
+                  const uint8_t *anim, float k);
 /* direct drawing of an image region (sprites) and billboards */
 void gpu_draw_region(Gpu *g, const GpuImage *im, int sx, int sy, int sw, int sh, float x, float y, float dw, float dh, int flip);
 void gpu_billboard(Gpu *g, const GpuImage *im, int rx, int ry, int rw, int rh, float x, float y, float z, float size);

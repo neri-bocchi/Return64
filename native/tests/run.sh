@@ -216,6 +216,27 @@ if cmp -s "$T/cube_flat.png" "$T/cube_smooth.png"; then pass; else fail "glSmoot
 if [ -s "$T/sph_smooth.png" ] && ! cmp -s "$T/sph_flat.png" "$T/sph_smooth.png"; then pass; else fail "glSmooth: a sphere gets smooth"; fi
 if [ -s "$T/sph_unlit.png" ] && cmp -s "$T/sph_unlit.png" "$T/sph_unlit_smooth.png"; then pass; else fail "glSmooth without lighting changes nothing"; fi
 
+# vertex light: glMkMesh(data, [uv], [light]) with r, g, b per corner (0 to 2), glMesh(id, [c], [k])
+printf -- 'glMkMesh({0,0,0, 0,1,0, 1,0,0, 1}, nil, {1,1,1})\n' > "$T/vl1.lua"
+case "$($R test "$T/vl1.lua" --frames 1 2>&1)" in *"glMkMesh: the light table must have 9 numbers per triangle (9), it has 3"*) pass ;; *) fail "glMkMesh: wrong light table size" ;; esac
+vlbig() {   # vlbig <file> <third argument of glMkMesh>: 20000 triangles, the VRAM they take
+  printf -- 'local d, l = {}, {} for i = 1, 20000 do for _, v in ipairs({0,0,0, 0,1,0, 1,0,0, 1}) do d[#d + 1] = v end for k = 1, 9 do l[#l + 1] = 1 end end\nfunction init() glMkMesh(d, nil, %s) end\n' "$2" > "$T/$1.lua"
+  $R test "$T/$1.lua" --frames 1 2>&1 | grep -o "VRAM [0-9.]* MB"
+}
+if [ "$(vlbig vlv0 nil)" = "VRAM 0.8 MB" ] && [ "$(vlbig vlv1 l)" = "VRAM 1.0 MB" ]; then pass; else fail "vertex light takes 12 more bytes of VRAM per triangle"; fi
+vlshape() {   # vlshape <file> <lines before drawing> <glMesh extra arguments>: a lit quad over the whole screen
+  printf -- 'local q\nfunction init() q = glMkMesh({-9,-9,0, -9,9,0, 9,9,0, 0x808080FF, -9,-9,0, 9,9,0, 9,-9,0, 0x808080FF}, nil, {0,0,0, 2,2,2, 1,0.5,0, 0,0,0, 1,0.5,0, 0.5,1,2}) end\nfunction draw() cls(BLACK) glCam(0, 0, -3, 0, 0, 0) %s glMesh(q%s) print(string.format("%%08x %%08x", pget(320, 240), pget(600, 400))) end\n' "$2" "$3" > "$T/$1.lua"
+  $R test "$T/$1.lua" --frames 1 --png "$T/$1.png" 2>/dev/null | head -1
+}
+vlshape vl_a '' ''
+vlshape vl_b 'glLight(1, 0, 0) glAmbient(0.9) glSmooth(true) glLit(false)' ''
+if [ -s "$T/vl_a.png" ] && cmp -s "$T/vl_a.png" "$T/vl_b.png"; then pass; else fail "vertex light ignores glLight, glAmbient, glSmooth and glLit"; fi
+if [ "$(vlshape vl_k0 '' ', nil, 0')" = "000000ff 000000ff" ]; then pass; else fail "glMesh with k = 0: black"; fi
+# (the center is on the diagonal between corners without blue light)
+if [ "$(vlshape vl_k4 '' ', WHITE, 4')" = "ffff00ff ffffffff" ]; then pass; else fail "vertex light: overbright is clamped to 255"; fi
+printf -- 'local q\nfunction init() q = glMkMesh({-9,-9,0, -9,9,0, 9,9,0, WHITE, -9,-9,0, 9,9,0, 9,-9,0, WHITE}, nil, {1,0.5,0, 1,0.5,0, 1,0.5,0, 1,0.5,0, 1,0.5,0, 1,0.5,0}) end\nfunction draw() cls(BLACK) glCam(0, 0, -3, 0, 0, 0) glMesh(q) print(string.format("%%08x", pget(320, 240))) end\n' > "$T/vlc.lua"
+if [ "$($R test "$T/vlc.lua" --frames 1 2>/dev/null | head -1)" = "ff8000ff" ]; then pass; else fail "vertex light: colored light"; fi
+
 # 6. examples: 300 frames without errors
 for f in ../examples/*.lua; do
   output=$($R test "$f" --frames 300 --press A,RIGHT,UP 2>&1)
@@ -229,6 +250,11 @@ if [ -x ./r64n ] && command -v node >/dev/null 2>&1 && ./r64n test tests/gpu.lua
   ./r64n test tests/smooth_scene.lua --img tests/colors --frames 2 --png "$T/smooth-sw.png" >/dev/null 2>&1
   ./r64n test tests/smooth_scene.lua --img tests/colors --frames 2 --gpu --png "$T/smooth-gl.png" >/dev/null 2>&1
   if node tests/compare.js "$T/smooth-sw.png" "$T/smooth-gl.png" 1 >/dev/null; then pass; else fail "OpenGL renderer differs from software: glSmooth"; fi
+  # vertex light: colored light up to 2 on a big mesh (GPU buffer), small lit meshes, a textured one with fog,
+  # a color override with k and a face seen from behind
+  ./r64n test tests/vlight_scene.lua --img tests/colors --frames 2 --png "$T/vlight-sw.png" >/dev/null 2>&1
+  ./r64n test tests/vlight_scene.lua --img tests/colors --frames 2 --gpu --png "$T/vlight-gl.png" >/dev/null 2>&1
+  if node tests/compare.js "$T/vlight-sw.png" "$T/vlight-gl.png" 1 >/dev/null; then pass; else fail "OpenGL renderer differs from software: vertex light"; fi
   for f in ../examples/*.lua tests/engine.lua; do
     n=$(basename "$f" .lua)
     ./r64n test "$f" --frames 120 --png "$T/$n-sw.png" >/dev/null 2>&1
@@ -269,6 +295,20 @@ if [ -e ../test/smooth.lua ] && [ -e ../test/smooth.png ] && command -v node >/d
   fi
 else
   echo "(no ../test/smooth.lua yet: skipping the Gouraud cross-check with the web version)"
+fi
+
+# the shared vertex light test program (../test/vlight.lua, made by the web version): the native software renderer
+# draws almost the same image as the web one (float precision), and OpenGL too
+if [ -e ../test/vlight.lua ] && [ -e ../test/vlight.png ] && command -v node >/dev/null 2>&1; then
+  vimg=""; [ -d ../test/vlight ] && vimg="--img ../test/vlight"
+  $R test ../test/vlight.lua $vimg --frames 30 --png "$T/vlight2-sw.png" >/dev/null 2>&1
+  if node tests/compare.js ../test/vlight.png "$T/vlight2-sw.png" 1 >/dev/null; then pass; else fail "vlight: the native software image differs from the web one"; fi
+  if [ -x ./r64n ] && ./r64n test tests/gpu.lua --frames 1 --gpu >/dev/null 2>&1; then
+    ./r64n test ../test/vlight.lua $vimg --frames 30 --gpu --png "$T/vlight2-gl.png" >/dev/null 2>&1
+    if node tests/compare.js "$T/vlight2-sw.png" "$T/vlight2-gl.png" 1 >/dev/null; then pass; else fail "vlight: OpenGL differs from software"; fi
+  fi
+else
+  echo "(no ../test/vlight.lua yet: skipping the vertex light cross-check with the web version)"
 fi
 
 rm -rf "$T"

@@ -19,15 +19,15 @@
   const BATCH_MAX_TRIS = 64;   // meshes of up to this many triangles are batched
   const BATCH_VERTS = 49152;   // vertices per batch
   const BAND = 16;             // rows per band of the 2D layer (gpu.js marks the bands it draws on)
-  const VTX = 44, BVTX = 60;   // bytes per vertex: mesh / batch (the batch adds the texture cell)
+  const VTX = 52, BVTX = 60;   // bytes per vertex: mesh (with the light per vertex, fixed and animated) / batch (with the texture cell)
   const VF = VTX / 4, BF = BVTX / 4;   // the same in floats
 
   const VS_3D = `
-attribute vec3 aPos; attribute vec3 aNrm; attribute vec3 aCen; attribute vec2 aUV; attribute vec4 aCol; attribute vec4 aCell; attribute vec3 aSNrm;
+attribute vec3 aPos; attribute vec3 aNrm; attribute vec3 aCen; attribute vec2 aUV; attribute vec4 aCol; attribute vec4 aCell; attribute vec3 aSNrm; attribute vec4 aLit; attribute vec4 aAnim;
 uniform vec4 uM0, uM1, uM2; uniform vec3 uC0, uC1, uC2;
 uniform vec3 uEye, uR, uU, uF; uniform vec4 uProj;
-uniform vec4 uLit; uniform vec4 uFog; uniform vec4 uOpt; uniform vec4 uOver; uniform vec3 uFogCol; uniform vec2 uTexS; uniform float uTexOn;
-varying vec4 vCol; varying vec2 vKF; varying vec2 vUV; varying vec4 vCell;
+uniform vec4 uLit; uniform vec4 uFog; uniform vec4 uOpt; uniform vec4 uOver; uniform vec3 uFogCol; uniform vec2 uTexS; uniform float uTexOn; uniform vec2 uK;
+varying vec4 vCol; varying vec2 vKF; varying vec2 vUV; varying vec4 vCell; varying vec3 vL;
 vec3 world(vec3 p) { return vec3(dot(uM0.xyz, p) + uM0.w, dot(uM1.xyz, p) + uM1.w, dot(uM2.xyz, p) + uM2.w); }
 void main() {
   vec3 w = world(aPos), c = world(aCen);
@@ -45,9 +45,14 @@ void main() {
   if (uFog.z > 0.5) ft = clamp((dot(c - uEye, uF) - uFog.x) / (uFog.y - uFog.x), 0.0, 1.0);
   vec4 base = uOpt.y > 0.5 ? uOver : aCol;
   if (uTexOn < 0.5 && base.a < 0.5 / 255.0) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
-  vec3 col = base.rgb * k;
-  vCol = vec4(col + (uFogCol - col) * ft, base.a);
+  // light per vertex (uOpt.w, glMkMesh with a light table): r, g, b of this corner (byte q: q / 127.5); uK.x
+  // multiplies it and uK.y the animated light; glLit, glLight, glAmbient and glSmooth do not apply
+  vec3 L = uOpt.w > 0.5 ? (aLit.rgb * uK.x + aAnim.rgb * uK.y) * (255.0 / 127.5) : vec3(k);
+  // the color goes as it is and the light apart: they are multiplied (and clamped) per pixel, like the
+  // software renderer does with a light above 1
+  vCol = base;
   vKF = vec2(k, ft);
+  vL = L;
   vUV = aUV * uTexS;
   vCell = aCell;
   vec3 d = w - uEye;
@@ -56,14 +61,14 @@ void main() {
 }`;
   const PRECISION = '#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n';
   const FS_3D = PRECISION + `
-varying vec4 vCol; varying vec2 vKF; varying vec2 vUV; varying vec4 vCell;
+varying vec4 vCol; varying vec2 vKF; varying vec2 vUV; varying vec4 vCell; varying vec3 vL;
 uniform sampler2D uTex; uniform vec2 uTexSize; uniform float uTexOn; uniform vec3 uFogCol;
 void main() {
-  if (uTexOn < 0.5) { gl_FragColor = vCol; return; }
+  if (uTexOn < 0.5) { vec3 b = min(vCol.rgb * vL, 1.0); gl_FragColor = vec4(b + (uFogCol - b) * vKF.y, vCol.a); return; }
   vec2 t = mod(floor(vUV), vCell.zw);
   vec4 tx = texture2D(uTex, (vCell.xy + t + 0.5) / uTexSize);
   if (tx.a < 0.5 / 255.0) discard;
-  vec3 c = tx.rgb * vKF.x;
+  vec3 c = min(tx.rgb * vL, 1.0);
   gl_FragColor = vec4(c + (uFogCol - c) * vKF.y, tx.a);
 }`;
   const VS_QUAD = 'attribute vec2 aP; attribute vec2 aT; varying vec2 vT;\nvoid main() { vT = aT; gl_Position = vec4(aP, 0.0, 1.0); }';
@@ -177,7 +182,7 @@ void main() {
 
     // ---- state ----
     attribs(m, on) {
-      const P = this.p3, list = m === M_MESH ? [P.aPos, P.aNrm, P.aCen, P.aUV, P.aCol, P.aSNrm] : m === M_BATCH ? [P.aPos, P.aNrm, P.aCen, P.aUV, P.aCol, P.aCell, P.aSNrm]
+      const P = this.p3, list = m === M_MESH ? [P.aPos, P.aNrm, P.aCen, P.aUV, P.aCol, P.aSNrm, P.aLit, P.aAnim] : m === M_BATCH ? [P.aPos, P.aNrm, P.aCen, P.aUV, P.aCol, P.aCell, P.aSNrm]
         : m === M_QUAD ? [this.pq.aP, this.pq.aT] : m === M_BILL ? [this.pb.aP, this.pb.aT] : m === M_LINE ? [this.pl.aPos] : [];
       for (const a of list) if (a !== undefined && a >= 0) { if (on) this.gl.enableVertexAttribArray(a); else this.gl.disableVertexAttribArray(a); }
     }
@@ -318,9 +323,10 @@ void main() {
     }
 
     // ---- meshes ----
-    // the vertices of n triangles (model coordinates) into a mesh buffer; vn: smooth normals (gpu.vnormals) or null
-    fillVerts(t, uv, n, colors, vn) {
-      const buf = new ArrayBuffer(VTX * n * 3), f = new Float32Array(buf), i8 = new Int8Array(buf), u = new Uint32Array(buf);
+    // the vertices of n triangles (model coordinates) into a mesh buffer; vn: smooth normals (gpu.vnormals) or null;
+    // light: the quantized light per vertex of the mesh (9 bytes per triangle) or null
+    fillVerts(t, uv, n, colors, vn, light, anim) {
+      const buf = new ArrayBuffer(VTX * n * 3), f = new Float32Array(buf), i8 = new Int8Array(buf), u = new Uint32Array(buf), u8 = new Uint8Array(buf);
       const white = this.g.pal32[63] >>> 0;
       for (let i = 0; i < n; i++) {
         const o = i * 9;
@@ -342,20 +348,23 @@ void main() {
           const sb = v * 4 + 40, N = vn ? vn.n : null, q = o + k * 3;
           if (sm) { i8[sb] = Math.round(N[q] * 127); i8[sb + 1] = Math.round(N[q + 1] * 127); i8[sb + 2] = Math.round(N[q + 2] * 127); }
           else { i8[sb] = rnx; i8[sb + 1] = rny; i8[sb + 2] = rnz; }
+          if (light) { const lb = v * 4 + 44, lq = i * 9 + k * 3; u8[lb] = light[lq]; u8[lb + 1] = light[lq + 1]; u8[lb + 2] = light[lq + 2]; }
+          if (anim) { const lb = v * 4 + 48, lq = i * 9 + k * 3; u8[lb] = anim[lq]; u8[lb + 1] = anim[lq + 1]; u8[lb + 2] = anim[lq + 2]; }
         }
       }
       return buf;
     }
     // buffer of a fixed mesh (primitives, glMkMesh and glModel do not change after creation)
     // (the smooth normals are added the first time the mesh is drawn with glSmooth)
-    meshVbo(t, uv, n, colors, smooth) {
+    // (a mesh with light per vertex always carries it: its light never changes)
+    meshVbo(t, uv, n, colors, smooth, light, anim) {
       let e = this.meshes.get(t);
       if (!e) { e = [null, null]; this.meshes.set(t, e); }
       const k = colors ? 1 : 0;
       if (!e[k] || (smooth && !e[k].sn)) {
         const gl = this.gl, vbo = e[k] ? e[k].vbo : gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-        gl.bufferData(gl.ARRAY_BUFFER, this.fillVerts(t, uv, n, colors, smooth ? this.g.vnormals(t) : null), gl.STATIC_DRAW);
+        gl.bufferData(gl.ARRAY_BUFFER, this.fillVerts(t, uv, n, colors, smooth ? this.g.vnormals(t) : null, light, anim), gl.STATIC_DRAW);
         e[k] = { vbo, n, sn: smooth };
       }
       return e[k];
@@ -456,16 +465,18 @@ void main() {
       }
       this.bn += n * 3;
     }
-    // n triangles in model coordinates (t: 9 numbers each), uv (6 each) if textured, color c or one per triangle
-    tris(t, uv, n, c, colors) {
+    // n triangles in model coordinates (t: 9 numbers each), uv (6 each) if textured, color c or one per triangle.
+    // light: light per vertex of the mesh (9 bytes per triangle), with brightness lk; those meshes are never batched
+    // anim: its animated light (same format) or null: then the light is light + anim * lk
+    tris(t, uv, n, c, colors, light, lk, anim) {
       if (n <= 0) return;
       const g = this.g, gl = this.gl, P = this.p3;
       const tex = !!(uv && g.tex);
       const im = this.makeKey(tex);
       // small meshes (floors, walls, cubes) are batched and drawn at once
-      if (n <= BATCH_MAX_TRIS) { this.batchAdd(im, t, uv, n, c, colors); return; }
+      if (n <= BATCH_MAX_TRIS && !light) { this.batchAdd(im, t, uv, n, c, colors); return; }
       this.batchFlush();
-      const e = this.meshVbo(t, uv, n, colors, this.key[28] === 1);
+      const e = this.meshVbo(t, uv, n, colors, this.key[28] === 1 && !light, light, anim);
       this.useTarget();
       this.setMode(M_MESH);
       this.keyUniforms(this.key, im);
@@ -476,7 +487,8 @@ void main() {
       this.u('uC0', b1 * c2 - b2 * c1, b2 * c0 - b0 * c2, b0 * c1 - b1 * c0);
       this.u('uC1', c1 * a2 - c2 * a1, c2 * a0 - c0 * a2, c0 * a1 - c1 * a0);
       this.u('uC2', a1 * b2 - a2 * b1, a2 * b0 - a0 * b2, a0 * b1 - a1 * b0);
-      this.u('uOpt', this.key[27], colors ? 0 : 1, this.key[28], 0);
+      this.u('uOpt', this.key[27], colors ? 0 : 1, this.key[28], light ? 1 : 0);
+      if (light) this.u('uK', anim ? 1 : lk, anim ? lk : 0);
       this.u('uOver', (c & 255) / 255, ((c >>> 8) & 255) / 255, ((c >>> 16) & 255) / 255, (c >>> 24) / 255);
       if (tex) {
         const tx = g.tex;
@@ -490,6 +502,8 @@ void main() {
       gl.vertexAttribPointer(P.aUV, 2, gl.FLOAT, false, VTX, 28);
       gl.vertexAttribPointer(P.aCol, 4, gl.UNSIGNED_BYTE, true, VTX, 36);
       if (P.aSNrm !== undefined && P.aSNrm >= 0) gl.vertexAttribPointer(P.aSNrm, 3, gl.BYTE, true, VTX, 40);
+      if (P.aLit !== undefined && P.aLit >= 0) gl.vertexAttribPointer(P.aLit, 4, gl.UNSIGNED_BYTE, true, VTX, 44);
+      if (P.aAnim !== undefined && P.aAnim >= 0) gl.vertexAttribPointer(P.aAnim, 4, gl.UNSIGNED_BYTE, true, VTX, 48);
       this.depth(gl.LESS);
       this.blending(1);
       gl.drawArrays(gl.TRIANGLES, 0, n * 3);

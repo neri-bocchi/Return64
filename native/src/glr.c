@@ -55,8 +55,9 @@
 #define MESH_SLOTS 2048
 #define TEX_SLOTS 1024
 
-/* mesh vertex: 44 bytes (n: face normal; sn: smooth normal of the corner, for glSmooth) */
-typedef struct { float p[3]; int8_t n[4]; int8_t sn[4]; float cen[3]; float uv[2]; uint8_t col[4]; } Vtx;
+/* mesh vertex: 52 bytes (n: face normal; sn: smooth normal of the corner, for glSmooth; lit: vertex light r, g, b
+ * of a glMkMesh mesh with a light table, q = 0..255 for 0..2; anim: its animated part) */
+typedef struct { float p[3]; int8_t n[4]; int8_t sn[4]; float cen[3]; float uv[2]; uint8_t col[4]; uint8_t lit[4]; uint8_t anim[4]; } Vtx;
 
 /* vertex of a batch of small meshes (already in the world, with the texture cell): 60 bytes */
 typedef struct { float p[3]; int8_t n[4]; int8_t sn[4]; float cen[3]; float uv[2]; uint8_t col[4]; float cell[4]; } BVtx;
@@ -64,19 +65,19 @@ typedef struct { float p[3]; int8_t n[4]; int8_t sn[4]; float cen[3]; float uv[2
 #define BATCH_VERTS 49152      /* vertices per batch */
 typedef struct { float f[29]; const GpuImage *im; int tw, th; } BatchKey;
 
-typedef struct { const void *key; int n, cols, sm; GLuint vbo; } MeshEnt;   /* sm: the buffer has the smooth normals */
+typedef struct { const void *key; int n, cols, sm, lit; GLuint vbo; } MeshEnt;   /* sm: the buffer has the smooth normals; lit: the vertex light */
 typedef struct { const void *key; int w, h; GLuint tex; } TexEnt;
 
 typedef struct {
   GLuint prog;
-  GLint aPos, aNrm, aSN, aCen, aUV, aCol, aCell;
+  GLint aPos, aNrm, aSN, aCen, aUV, aCol, aCell, aLit, aAnim;
   GLint uM0, uM1, uM2, uC0, uC1, uC2, uEye, uR, uU, uF, uProj, uLit, uFog, uOpt, uOver, uFogCol, uTexS;
-  GLint uTex, uTexSize, uTexOn;
+  GLint uTex, uTexSize, uTexOn, uK;
 } Prog3D;
 
 /* slots of the uniform cache of the 3D program */
 enum { US_uM0, US_uM1, US_uM2, US_uC0, US_uC1, US_uC2, US_uEye, US_uR, US_uU, US_uF, US_uProj, US_uLit, US_uFog, US_uOpt, US_uOver,
-       US_uFogCol, US_uTexS, US_uTexSize, US_uTexOn, US_COUNT };
+       US_uFogCol, US_uTexS, US_uTexSize, US_uTexOn, US_uK, US_COUNT };
 
 typedef struct {
   Gpu *g;
@@ -102,11 +103,11 @@ static Glr *R(Gpu *g) { return (Glr *)g->hwdata; }
 
 /* ================= shaders ================= */
 static const char *VS_3D =
-  "attribute vec3 aPos; attribute vec3 aNrm; attribute vec3 aSN; attribute vec3 aCen; attribute vec2 aUV; attribute vec4 aCol; attribute vec4 aCell;\n"
-  "uniform vec4 uM0, uM1, uM2; uniform vec3 uC0, uC1, uC2;\n"
+  "attribute vec3 aPos; attribute vec3 aNrm; attribute vec3 aSN; attribute vec3 aCen; attribute vec2 aUV; attribute vec4 aCol; attribute vec4 aCell; attribute vec4 aLit; attribute vec4 aAnim;\n"
+  "uniform vec4 uM0, uM1, uM2; uniform vec3 uC0, uC1, uC2; uniform vec2 uK;\n"
   "uniform vec3 uEye, uR, uU, uF; uniform vec4 uProj;\n"
   "uniform vec4 uLit; uniform vec4 uFog; uniform vec4 uOpt; uniform vec4 uOver; uniform vec3 uFogCol; uniform vec2 uTexS; uniform float uTexOn;\n"
-  "varying vec4 vCol; varying vec2 vKF; varying vec2 vUV; varying vec4 vCell;\n"
+  "varying vec4 vCol; varying vec2 vKF; varying vec2 vUV; varying vec4 vCell; varying vec3 vL;\n"
   "vec3 world(vec3 p) { return vec3(dot(uM0.xyz, p) + uM0.w, dot(uM1.xyz, p) + uM1.w, dot(uM2.xyz, p) + uM2.w); }\n"
   "void main() {\n"
   "  vec3 w = world(aPos), c = world(aCen);\n"
@@ -125,8 +126,12 @@ static const char *VS_3D =
   "  vec4 base = uOpt.y > 0.5 ? uOver : aCol;\n"
   /* untextured with alpha 0: the whole triangle is dropped here (a discard would slow down every fragment) */
   "  if (uTexOn < 0.5 && base.a < 0.5 / 255.0) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }\n"
-  "  vec3 col = base.rgb * k;\n"
-  "  vCol = vec4(col + (uFogCol - col) * ft, base.a);\n"
+  /* vertex light (uOpt.w): the light of the corner (0..2 per channel) times uK.x plus its animated part times uK.y,
+   * instead of glLight and glAmbient */
+  "  vec3 L = uOpt.w > 0.5 ? (aLit.rgb * uK.x + aAnim.rgb * uK.y) * (255.0 / 127.5) : vec3(k);\n"
+  /* the color is lit (and clamped, the light goes up to 2) per pixel, like the software renderer */
+  "  vCol = base;\n"
+  "  vL = L;\n"
   "  vKF = vec2(k, ft);\n"
   "  vUV = aUV * uTexS;\n"
   "  vCell = aCell;\n"
@@ -139,14 +144,14 @@ static const char *VS_3D =
   "#ifdef GL_ES\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n#endif\n"
 
 static const char *FS_3D = FS_PRECISION
-  "varying vec4 vCol; varying vec2 vKF; varying vec2 vUV; varying vec4 vCell;\n"
+  "varying vec4 vCol; varying vec2 vKF; varying vec2 vUV; varying vec4 vCell; varying vec3 vL;\n"
   "uniform sampler2D uTex; uniform vec2 uTexSize; uniform float uTexOn; uniform vec3 uFogCol;\n"
   "void main() {\n"
-  "  if (uTexOn < 0.5) { gl_FragColor = vCol; return; }\n"
+  "  if (uTexOn < 0.5) { vec3 b = min(vCol.rgb * vL, 1.0); gl_FragColor = vec4(b + (uFogCol - b) * vKF.y, vCol.a); return; }\n"
   "  vec2 t = mod(floor(vUV), vCell.zw);\n"                       /* repeat inside the cell */
   "  vec4 tx = texture2D(uTex, (vCell.xy + t + 0.5) / uTexSize);\n"
   "  if (tx.a < 0.5 / 255.0) discard;\n"                          /* alpha 0: neither color nor depth */
-  "  vec3 c = tx.rgb * vKF.x;\n"
+  "  vec3 c = min(tx.rgb * vL, 1.0);\n"
   "  gl_FragColor = vec4(c + (uFogCol - c) * vKF.y, tx.a);\n"
   "}\n";
 
@@ -264,17 +269,18 @@ enum { M_NONE, M_MESH, M_BATCH, M_QUAD, M_BILL, M_LINE };
 
 static void attribs(Glr *r, int m, int on) {
   Prog3D *P = &r->p3;
-  GLint list[7] = {-1, -1, -1, -1, -1, -1, -1};
+  GLint list[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
   switch (m) {
     case M_MESH: case M_BATCH:
       list[0] = P->aPos; list[1] = P->aNrm; list[2] = P->aCen; list[3] = P->aUV; list[4] = P->aCol; list[6] = P->aSN;
       if (m == M_BATCH) list[5] = P->aCell;
+      else { list[5] = P->aAnim; list[7] = P->aLit; }   /* the batch never has vertex light (lit meshes use their buffer) */
       break;
     case M_QUAD: list[0] = r->pq_aP; list[1] = r->pq_aT; break;
     case M_BILL: list[0] = r->pb_aP; list[1] = r->pb_aT; break;
     case M_LINE: list[0] = r->pl_aPos; break;
   }
-  for (int i = 0; i < 7; i++) if (list[i] >= 0) { if (on) glEnableVertexAttribArray(list[i]); else glDisableVertexAttribArray(list[i]); }
+  for (int i = 0; i < 8; i++) if (list[i] >= 0) { if (on) glEnableVertexAttribArray(list[i]); else glDisableVertexAttribArray(list[i]); }
 }
 static void set_mode(Glr *r, int m) {
   if (r->mode == m) return;
@@ -424,7 +430,8 @@ static void face_normal(const float *a, const float *b, const float *c, float *n
   float l = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]); if (l > 0) { n[0] /= l; n[1] /= l; n[2] /= l; }
 }
 static inline void set_col(uint8_t *o, uint32_t c) { o[0] = (uint8_t)c; o[1] = (uint8_t)(c >> 8); o[2] = (uint8_t)(c >> 16); o[3] = (uint8_t)(c >> 24); }
-static void fill_verts(Glr *r, Vtx *out, const float *t, const float *uv, int n, const uint32_t *colors, const float *sn) {
+static void fill_verts(Glr *r, Vtx *out, const float *t, const float *uv, int n, const uint32_t *colors, const float *sn, const uint8_t *light,
+                       const uint8_t *anim) {
   for (int i = 0; i < n; i++) {
     const float *a = t + i * 9, *b = a + 3, *c = a + 6;
     float nn[3]; face_normal(a, b, c, nn);
@@ -439,18 +446,25 @@ static void fill_verts(Glr *r, Vtx *out, const float *t, const float *uv, int n,
       memcpy(v->cen, cen, sizeof cen);
       v->uv[0] = uv ? uv[i * 6 + k * 2] : 0; v->uv[1] = uv ? uv[i * 6 + k * 2 + 1] : 0;
       set_col(v->col, pc);
+      if (light) { v->lit[0] = light[i * 9 + k * 3]; v->lit[1] = light[i * 9 + k * 3 + 1]; v->lit[2] = light[i * 9 + k * 3 + 2]; }
+      else v->lit[0] = v->lit[1] = v->lit[2] = 0;
+      v->lit[3] = 0;
+      if (anim) { v->anim[0] = anim[i * 9 + k * 3]; v->anim[1] = anim[i * 9 + k * 3 + 1]; v->anim[2] = anim[i * 9 + k * 3 + 2]; }
+      else v->anim[0] = v->anim[1] = v->anim[2] = 0;
+      v->anim[3] = 0;
     }
   }
 }
 /* VBO of a fixed mesh (primitives and glMkMesh do not change after creation); NULL if it must be streamed */
-static MeshEnt *mesh_vbo(Glr *r, const float *t, const float *uv, int n, const uint32_t *colors, const float *sn) {
+static MeshEnt *mesh_vbo(Glr *r, const float *t, const float *uv, int n, const uint32_t *colors, const float *sn, const uint8_t *light,
+                         const uint8_t *anim) {
   size_t i = hash_ptr(t, MESH_SLOTS);
   for (size_t k = 0; k < MESH_SLOTS; k++, i = (i + 1) % MESH_SLOTS) {
     MeshEnt *e = &r->meshes[i];
     if (e->key == t && e->n == n && e->cols == (colors != NULL)) {
       if (sn && !e->sm) {   /* first time drawn with glSmooth: the buffer gets the smooth normals */
         Vtx *v = tmp_verts(r, (size_t)n * 3);
-        fill_verts(r, v, t, uv, n, colors, sn);
+        fill_verts(r, v, t, uv, n, colors, sn, light, anim);
         glBindBuffer(GL_ARRAY_BUFFER, e->vbo);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(sizeof(Vtx) * n * 3), v, GL_STATIC_DRAW);
         e->sm = 1;
@@ -459,11 +473,11 @@ static MeshEnt *mesh_vbo(Glr *r, const float *t, const float *uv, int n, const u
     }
     if (!e->key) {
       Vtx *v = tmp_verts(r, (size_t)n * 3);
-      fill_verts(r, v, t, uv, n, colors, sn);
+      fill_verts(r, v, t, uv, n, colors, sn, light, anim);
       glGenBuffers(1, &e->vbo);
       glBindBuffer(GL_ARRAY_BUFFER, e->vbo);
       glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(sizeof(Vtx) * n * 3), v, GL_STATIC_DRAW);
-      e->key = t; e->n = n; e->cols = colors != NULL; e->sm = sn != NULL;
+      e->key = t; e->n = n; e->cols = colors != NULL; e->sm = sn != NULL; e->lit = light != NULL;
       return e;
     }
   }
@@ -570,15 +584,18 @@ static void batch_add(Glr *r, const BatchKey *k, const float *t, const float *uv
   r->bn += (size_t)n * 3;
 }
 
-static void hw_tris(Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors, const float *sn) {
+static void hw_tris(Gpu *g, const float *t, const float *uv, int n, uint32_t c, const uint32_t *colors, const float *sn,
+                    const uint8_t *light, const uint8_t *anim, float lk) {
   if (n <= 0) return;
   Glr *r = R(g);
   int tex = uv && g->tex_on && g->tex;
   BatchKey k; make_key(g, tex, &k);
   /* small meshes (floors, walls, cubes) are batched and drawn at once */
-  if (n <= BATCH_MAX_TRIS) { batch_add(r, &k, t, uv, n, c, colors, sn); return; }
+  /* (meshes with vertex light always use their own buffer: it keeps the light of each corner) */
+  if (n <= BATCH_MAX_TRIS && !light) { batch_add(r, &k, t, uv, n, c, colors, sn); return; }
   batch_flush(r);
-  MeshEnt *e = mesh_vbo(r, t, uv, n, colors, sn);
+  MeshEnt *e = mesh_vbo(r, t, uv, n, colors, light ? NULL : sn, light, anim);
+  if (!e && light) return;   /* table full: should not happen */
   if (!e) {   /* table full: should not happen; drawn in pieces in batches */
     for (int i = 0; i < n; i += BATCH_MAX_TRIS) {
       int q = n - i < BATCH_MAX_TRIS ? n - i : BATCH_MAX_TRIS;
@@ -597,7 +614,8 @@ static void hw_tris(Gpu *g, const float *t, const float *uv, int n, uint32_t c, 
   U3(r, uC0, b1 * c2 - b2 * c1, b2 * c0 - b0 * c2, b0 * c1 - b1 * c0);
   U3(r, uC1, c1 * a2 - c2 * a1, c2 * a0 - c0 * a2, c0 * a1 - c1 * a0);
   U3(r, uC2, a1 * b2 - a2 * b1, a2 * b0 - a0 * b2, a0 * b1 - a1 * b0);
-  U4(r, uOpt, k.f[27], colors ? 0.0f : 1.0f, k.f[28], 0);
+  U4(r, uOpt, k.f[27], colors ? 0.0f : 1.0f, light ? 0.0f : k.f[28], light ? 1.0f : 0.0f);
+  if (light) U2(r, uK, anim ? 1.0f : lk, anim ? lk : 0.0f);
   U4(r, uOver, (c & 255) / 255.0f, ((c >> 8) & 255) / 255.0f, ((c >> 16) & 255) / 255.0f, (c >> 24) / 255.0f);
   if (tex) {
     U2(r, uTexS, g->trw * g->tru, g->trh * g->trv);
@@ -610,6 +628,8 @@ static void hw_tris(Gpu *g, const float *t, const float *uv, int n, uint32_t c, 
   glVertexAttribPointer(P->aCen, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void *)offsetof(Vtx, cen));
   glVertexAttribPointer(P->aUV, 2, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void *)offsetof(Vtx, uv));
   glVertexAttribPointer(P->aCol, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vtx), (void *)offsetof(Vtx, col));
+  if (P->aLit >= 0) glVertexAttribPointer(P->aLit, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vtx), (void *)offsetof(Vtx, lit));
+  if (P->aAnim >= 0) glVertexAttribPointer(P->aAnim, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vtx), (void *)offsetof(Vtx, anim));
   depth(r, GL_LESS);
   blend3d(r);
   glDrawArrays(GL_TRIANGLES, 0, n * 3);
@@ -720,9 +740,9 @@ int glr_attach(Gpu *g, char *err, size_t errlen) {
       !(r->pb = program(VS_BILL, FS_BILL, err, errlen)) || !(r->pl = program(VS_LINE, FS_LINE, err, errlen))) { free(r); return -1; }
   #define A(n) P->n = glGetAttribLocation(P->prog, #n)
   #define U(n) P->n = glGetUniformLocation(P->prog, #n)
-  A(aPos); A(aNrm); A(aSN); A(aCen); A(aUV); A(aCol); A(aCell);
+  A(aPos); A(aNrm); A(aSN); A(aCen); A(aUV); A(aCol); A(aCell); A(aLit); A(aAnim);
   U(uM0); U(uM1); U(uM2); U(uC0); U(uC1); U(uC2); U(uEye); U(uR); U(uU); U(uF); U(uProj); U(uLit); U(uFog); U(uOpt);
-  U(uOver); U(uFogCol); U(uTexS); U(uTex); U(uTexSize); U(uTexOn);
+  U(uOver); U(uFogCol); U(uTexS); U(uTex); U(uTexSize); U(uTexOn); U(uK);
   #undef A
   #undef U
   r->pq_aP = glGetAttribLocation(r->pq, "aP"); r->pq_aT = glGetAttribLocation(r->pq, "aT");

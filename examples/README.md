@@ -25,10 +25,10 @@ examples/
 | 06 | **Bounce** | Paddle tennis for 1 or 2 players (two joysticks or one keyboard), with a custom PNG font | 23 KB |
 | 07 | **Sun Road** | Arcade racing on a road built as you go, with curves, hills, forks, themes and `.glb` cars | 385 KB |
 | 08 | **Wrecker** | A crane with a wrecking ball and 2D rigid-body physics (`-- include: physics`) | 27 KB |
-| 09 | **Fortress 64** | Quake-style world: BSP, PVS, baked colored and animated light, collisions (`-- include: bsp`) | 2.4 MB |
+| 09 | **Fortress 64** | Quake-style world: BSP, PVS, colored and animated light baked per vertex, collisions (`-- include: bsp`) | 4.1 MB |
 | 10 | **Rolo Rush** | Fast 3D platformer with momentum physics: loops, banked turns, jumps | 42 KB |
 | 11 | **Sound Board** | Recorded `.wav` sounds: effects at any speed and a looping music track | 221 KB |
-| 12 | **Clay Studio** | Smooth shading (`glSmooth`): the same piece flat and smooth side by side, with a moving light | 6 KB |
+| 12 | **Clay Studio** | Smooth shading (`glSmooth`) with textures: the same piece flat and smooth side by side, with a moving light | 119 KB |
 
 The controls of each game are at the top of its `.lua` file.
 
@@ -63,7 +63,9 @@ Everything (track, models, clouds and islands) is built with `glMkMesh` at start
 
 **Clay Studio** builds a torus, a lathe-turned vase and a lumpy blob with `glMkMesh` and shows each one (and the
 console's sphere, cylinder and cube) twice: flat on the left, `glSmooth(true)` on the right. The cube looks the
-same on both sides, because edges sharper than 60° stay hard.
+same on both sides, because edges sharper than 60° stay hard. The glazes, the wood of the turntable and the floor
+tiles are textures (`12_smooth/clay.png`, drawn by `tools/art.js`); the meshes carry UVs that go once around
+and once along each piece, and X turns the textures off to compare.
 
 ## Playing them
 

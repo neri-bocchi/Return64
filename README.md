@@ -21,11 +21,11 @@ into **`.r64` cartridges**. The same cartridge runs in two consoles:
 |---|---|
 | Screen | 640×480 (4:3) by default and at most; each game can ask for a smaller one with `-- res: 320x240` |
 | Colors | 32-bit `0xRRGGBBAA` (8 bits per channel) with alpha 0-255 and blending, like Vircon32 |
-| Rendering | Z-buffer, flat or smooth (Gouraud, `glSmooth`) shading, perspective-correct textures, fog, near-plane clipping, billboards and alpha blending |
+| Rendering | Z-buffer, flat or smooth (Gouraud, `glSmooth`) shading, baked RGB light per vertex, perspective-correct textures, fog, near-plane clipping, billboards and alpha blending |
 | 3D primitives | `glCube`, `glPlane`, `glPyramid`, `glSphere`, `glCyl`, `glTri`, `glLine`, `glSpr`, custom meshes (`glMkMesh`) and `.glb` models (`glModel`) |
 | CPU | **R64 CPU** at 12 MHz: **200,000 cycles per frame** at 60 fps. Every Lua instruction and every console function costs cycles (see [The R64 CPU](#the-r64-cpu)) |
 | RAM | 16 MB for the game's Lua data (enforced by the native console) |
-| VRAM | 64 MB for images and meshes: 4 bytes per pixel, 40 bytes per triangle (64 with UVs) |
+| VRAM | 64 MB for images and meshes: 4 bytes per pixel, 40 bytes per triangle (+24 with UVs, +12 with light per vertex, +12 with animated light) |
 | GPU | **100,000 triangles per frame**, with its own budget (the CPU does not pay per triangle) |
 | Logic | Fixed 60 Hz (or 30 with `-- fps: 30`) |
 | Sound | 8 voices: square, triangle, sawtooth, sine and noise, or recorded `.wav` sounds (`sfx`) |
@@ -107,7 +107,7 @@ text(string.format("CPU %d%%  GPU %d%%", cpuuse() * 100, gpuuse() * 100), 8, 8, 
 | Game | CPU (average / worst frame) |
 |---|---|
 | Hello 3D | 0.5 % |
-| Fortress 64 | 14 % / 21 % |
+| Fortress 64 | 9 % / 14 % |
 | Rolo Rush | 7 % / 25 % |
 | Dungeon 64 (100 zombies) | 28 % / 34 % |
 
@@ -212,6 +212,33 @@ glSmooth(false)              -- back to flat (the default)
 - **Cost:** `glSmooth` costs 5 cycles; the triangles cost the same CPU and GPU budget as flat ones. With WebGL or OpenGL it is free;
   the software renderer is somewhat slower on smooth triangles, especially textured ones.
 
+### Baked light per vertex
+
+```lua
+-- each corner of each triangle brings its own light: r, g, b from 0 (dark) through 1 (normal) to 2 (double)
+local tris = {0,0,0, 0,1,0, 1,1,0, WHITE}
+local light = {1,0.6,0.3,  0.2,0.2,0.4,  2,2,2}      -- warm, dim blue, overbright
+local M = glMkMesh(tris, uvs, light)                -- uvs can be nil
+glMesh(M)                                           -- the light is blended across the triangle
+glMesh(M, nil, 0.5)                                 -- the same light at half brightness (flicker, fades)
+
+-- a light that flickers on top of a steady one: its part goes in a table of its own
+local F = glMkMesh(tris, uvs, steady, flicker)
+glMesh(F, nil, 0)                                   -- the flicker off: only the steady light is left
+glMesh(F, nil, 1.5)                                 -- steady + flicker * 1.5
+```
+
+- **What it is for:** light computed beforehand (by a level compiler such as `tools/map.js`, or by the game when it builds
+  a mesh), with colors and soft gradients, without one mesh per light level.
+- **How it is drawn:** each channel of the color or the texel is multiplied by the light and limited to 255, then fog is
+  applied per triangle. `glLit`, `glLight`, `glAmbient` and `glSmooth` do not apply to these meshes; `glMesh`'s third
+  argument multiplies their light (0 to 4).
+- **Animated light:** a fourth table, with the same format, holds the light of a source that changes (a torch, a
+  fluorescent tube). Then `glMesh`'s third argument multiplies only that part: the light of each corner is
+  `light + animated * k`, so when the source goes out each corner keeps exactly the light of the other sources.
+- **Storage:** the light is stored with 8 bits per channel (256 steps from 0 to 2) and takes 12 more bytes of VRAM per
+  triangle (and 12 more with the animated table).
+
 ### 3D models (.glb)
 
 ```lua
@@ -265,7 +292,7 @@ end
 2. **BSP:** builds the tree with the planes of the faces. Each leaf is empty or solid.
 3. **Portals:** finds the openings between empty leaves and floods the map from the player. That discards the faces that can only be seen from outside; if there is a **leak** (an opening to the outside), it tells you where.
 4. **Zones and PVS:** groups the leaves into zones and computes which zones can be seen from each one. Quake computes it exactly with the portals; here it is approximated by casting rays between the portals.
-5. **Baked light with shadows:** computes the `light` entities with Quake's formula (`light` = intensity, falls off by 1 per unit) on a 16-texel grid. The console shades per mesh, so each zone has one mesh per light level, drawn with `glLight(0, 0, 0)` + `glAmbient(level)`. The specification did not need to change.
+5. **Baked light with shadows:** computes the `light` entities with Quake's formula (`light` = intensity, falls off by 1 per unit), with their color, at the vertices of the faces, which are cut on a 16-texel grid like Quake's lightmaps. The meshes carry that light (`glMkMesh(tris, uv, light)`, see [Baked light per vertex](#baked-light-per-vertex)) and the console blends it across each triangle: no steps between light levels, and colored lights mix on the walls. A cell whose light is (almost) the same everywhere goes whole, in 2 triangles.
 6. **Textures:** all of them go into an atlas (`textures.png`) divided into cells. Faces are cut on the texture grid so that it repeats; if the 4 light pieces of a cell end up equal, the cell goes whole.
 
 **`worldspawn` keys** (properties in TrenchBroom):
@@ -273,7 +300,7 @@ end
 - `atlas`, `cell` (32), `columns`.
 - `scale`: units per meter, 32 by default (Quake's player is 56 units tall, 1.75 m).
 - `light`: minimum light.
-- `levels` (8), `zone` (256 units), `lightstep` (16).
+- `zone` (256 units), `lightstep` (16).
 
 **Special textures:**
 - `clip`: collides but is not visible.
@@ -282,22 +309,20 @@ end
 
 **Lights** (`light` entities):
 - `light`: intensity, as in Quake (300 by default); it fades by 1 per unit of distance.
-- `_color`: color of the light, `"r g b"` from 0 to 1 or from 0 to 255. For each light color the compiler writes a tinted copy of the atlas next to the `.map` (`textures_tint2.png`, …) and each surface uses the copy of the color that lights it most.
+- `_color`: color of the light, `"r g b"` from 0 to 1 or from 0 to 255. The colors of nearby lights mix on the walls.
 - `style`: animated light, like Quake's light styles: `1` torch flicker, `2` slow pulse, `3` candle, `4` strobe, `5` failing fluorescent.
 - `pattern`: an animated light of your own, with letters from `a` (dark) through `m` (normal) to `z` (double), 10 per second. For example `"mmamammmmammamamaaamammma"`.
 
-Surfaces lit mostly by an animated light go into meshes of their own, and `world:draw` changes their brightness every frame with `glAmbient`.
-
-**Smoother light:** `levels` sets how many light levels there are (8 by default) and `levelgamma` how they are spread: above 1 puts more of them in the dark range, where the eye notices the steps most. The fortress uses 12 levels with `levelgamma` 1.6.
+**Animated lights:** each face lit by an animated light (at least 4 units of light at some vertex) goes into a mesh of that style, with the light of the style in a table of its own (`glMkMesh(tris, uv, light, animated)`). `world:draw` changes only that part every frame (`glMesh(id, nil, brightness)`), so when a light goes out the walls keep the light of the others, with the same gradients. The style is chosen per face, so a dimming wall has no seams. The rest of the map is drawn as it was baked, without touching any light state.
 
 **Light for objects:** the compiler also measures the light (with its color and its animated style) on a grid of points every 2 m (`probe`, in units). `world:lightAt(x, y, z)` blends the nearest points and returns `r, g, b` from 0 to 1, so an object takes the light of the place where it is, as Quake does with its models.
 
 **Effects:**
-- `world:glow(x, y, z, size, tint)` draws a halo with the color of a light, if the atlas has a cell named `glow` (it gets tinted like the rest). Light entities carry their `tint` and their animated style (`lstyle`); `world:style(id)` gives the current value of a style.
+- `world:glow(x, y, z, size, tint)` draws a halo with the color of a light, if the atlas has a cell named `glow`: the compiler writes that cell once per light color in `textures_glow.png`. Light entities carry their `tint` (their cell there) and their animated style (`lstyle`); `world:style(id)` gives the current value of a style.
 - `world:surfaces("*lava")` gives the tops of the brushes with that texture (the fortress makes embers rise from them).
 - `world:zoneDrawn(zone)` says whether a zone was drawn in the last frame, to skip effects nobody can see.
 
-In the fortress, the colored and animated light, the 12 levels and the effects raised the meshes from 109 to 321 (out of 512) and the triangles from 17,000 to 23,900.
+In the fortress, the light per vertex took the meshes from 321 (one per zone, light level, color and style) down to 44 (one per zone and style), and the triangles from 23,900 to 27,400 (more cells are cut where the light changes).
 
 Point entities reach the game through `world:entities(class)`, with `x, y, z` in meters and all their keys.
 
@@ -305,10 +330,10 @@ Point entities reach the game through `world:entities(class)`, with `x, y, z` in
 - `world:trace` moves a box up to the first thing it touches.
 - `world:move` adds Quake's physics: acceleration, friction, gravity, jumping, sliding along walls, steps up to 18 units and slopes up to 45°.
 
-**Cost in the fortress (16 colored lights, 4 of them animated, 86 brushes, 23,900 triangles, halos, shadows and embers):**
-- It uses 12-14% of the CPU on average (21% at the worst moment) and up to 17,000 triangles per frame.
-- It takes 2.2 MB of VRAM: the atlas has 64×64 cells (64 texels per meter, faces at scale 0.5 with `"lightstep" "32"` so the light grid stays at half a meter), and there are 4 tinted copies of it.
-- The cartridge weighs 2.4 MB because the map travels as Lua tables, along with the 4 atlases.
+**Cost in the fortress (16 colored lights, 4 of them animated, 86 brushes, 27,400 triangles, halos, shadows and embers):**
+- It uses 9% of the CPU on average (14% at the worst moment) and up to 17,800 triangles per frame.
+- It takes 2.5 MB of VRAM, almost all of it the meshes with their UVs and light (76 bytes per triangle, 88 on the walls with an animated light): the atlas has 64×64 cells (64 texels per meter, faces at scale 0.5 with `"lightstep" "32"`, so there is a vertex with light every half meter where the light changes).
+- The cartridge weighs 4.1 MB because the map travels as Lua tables, with 9 light values per triangle (18 where there is an animated light).
 
 **To play on Android** there are three ways:
 1. Export the game with `r64 export`, copy the `.html` to the phone and open it in Chrome. It works offline.

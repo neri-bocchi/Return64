@@ -68,8 +68,8 @@
     ['glTri', '(x1,y1,z1, x2,y2,z2, x3,y3,z3, c)', '3D triangle', '3d'],
     ['glLine', '(x1,y1,z1, x2,y2,z2, c)', '3D line', '3d'],
     ['glSpr', '(id, x, y, z, size)', 'Billboard sprite in 3D', '3d'],
-    ['glMkMesh', '(data, [uv])', 'Creates a mesh from {x1,y1,z1, x2,y2,z2, x3,y3,z3, c, ...}; optional uv: {u1,v1, u2,v2, u3,v3, ...} per triangle. Up to 20000 triangles per mesh and 512 meshes; uses VRAM (40 bytes per triangle, 64 with UV, out of 64 MB). Returns its id', '3d'],
-    ['glMesh', '(id, [c])', 'Draws a mesh (glModel meshes with a texture use it on their own)', '3d'],
+    ['glMkMesh', '(data, [uv], [light], [anim])', 'Creates a mesh from {x1,y1,z1, x2,y2,z2, x3,y3,z3, c, ...}; optional uv: {u1,v1, u2,v2, u3,v3, ...} per triangle; optional light: {r1,g1,b1, r2,g2,b2, r3,g3,b3, ...} per triangle, baked light of each corner from 0 to 2 (then glLit, glLight, glAmbient and glSmooth do not apply); optional anim: the same for a light that changes, which the k of glMesh multiplies alone. Up to 20000 triangles per mesh and 512 meshes; uses VRAM (40 bytes per triangle, +24 with UV, +12 with light, +12 with anim, out of 64 MB). Returns its id', '3d'],
+    ['glMesh', '(id, [c], [k])', 'Draws a mesh (glModel meshes with a texture use it on their own). k: brightness of a mesh with light per vertex, 0 to 4 (1 by default), or of its anim part if it has one', '3d'],
     ['glModel', '(name, [{height=, scale=, rotate=}])', 'Builds the mesh of a .glb model in the cartridge (game/name.glb), standing on y = 0 and centered; height in meters or scale, rotate in degrees. If it is animated it returns a list with one id per frame (16); otherwise, the id for glMesh', '3d'],
     ['glProject', '(x, y, z)', 'Projects to the screen: returns sx, sy, z (or nil if it is behind)', '3d'],
     // Input

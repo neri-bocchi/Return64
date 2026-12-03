@@ -11,9 +11,9 @@
 //      discard the faces that can only be seen from outside (if the map has a "leak", a warning is printed).
 //   4. Zones (clusters): neighboring empty leaves grouped by region. The PVS says which zones can be seen from
 //      each zone; Quake computes it exactly with the portals, here it is approximated by casting rays between portals.
-//   5. Baked light: the map lights ("light" entities) are computed once, with shadows, on a grid of
-//      16 texels like Quake's lightmaps. The console shades one level per mesh (glAmbient), so
-//      each zone has one mesh per light level.
+//   5. Baked light: the map lights ("light" entities) are computed once, with shadows and their color, at the
+//      vertices of the faces, which are cut on a grid of 16 texels like Quake's lightmaps. The console blends
+//      that light across each triangle (glMkMesh with a light table), so it has no steps between levels.
 //   6. Textures: all of them in one image (atlas) divided into cells. Faces are cut on the texture grid
 //      so that each piece uses a single cell and the texture repeats correctly.
 //
@@ -24,24 +24,22 @@
 //   columns    cells per row of the atlas (default: the number of textures, at most 8)
 //   scale      map units per meter (default 32: the player is 56 units tall, 1.75 m)
 //   light      minimum light on the whole map, as in Quake (default 10)
-//   levels     number of light levels (default 8)
-//   levelgamma spacing of the levels: above 1 puts more of them in the dark range (default 1, evenly spaced)
 //   zone       size of the zones in units (default 256)
-//   lightstep  light grid in texels (default 16)
+//   lightstep  light grid in texels (default 16): the faces get a vertex every lightstep texels where the light changes
 //   probe      spacing of the light probes in units (default 64): lib/bsp.lua world:lightAt() reads them
 // Special textures: "clip" (collides but is neither drawn nor hides anything), "skip" (hides but is not drawn)
 // and the ones that start with "*" (glow on their own, like Quake's lava).
 //
 // "light" entity keys:
 //   light      intensity, as in Quake (default 300): it fades by 1 per unit of distance
-//   _color     color of the light, "r g b" from 0 to 1 or from 0 to 255 (default white). For each light color the
-//              compiler writes a tinted copy of the atlas next to the .map (<atlas>_tint2.png, ...), and every
-//              surface uses the copy of the color that lights it most
+//   _color     color of the light, "r g b" from 0 to 1 or from 0 to 255 (default white). The colors mix on the
+//              walls. If the atlas has a "glow" cell, the compiler writes <atlas>_glow.png next to the .map: that
+//              cell once per light color, for the halos (world:glow)
 //   style      animated light: 1 torch flicker, 2 slow pulse, 3 candle, 4 strobe, 5 failing fluorescent
 //   pattern    an animated light of your own: letters from a (dark) to z (double), m is normal brightness,
 //              10 per second (like Quake's light styles). It overrides "style"
 //   Surfaces lit mostly by an animated light go into their own meshes, whose brightness lib/bsp.lua changes
-//   every frame with glAmbient.
+//   every frame (glMesh with a brightness).
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -215,9 +213,7 @@ function compile(text, opts = {}) {
   const aw = cw * columns, ah = ch * Math.ceil(names.length / columns);
   const scale = Number(K.scale) || 32;
   const minLight = K.light !== undefined ? Number(K.light) : 10;
-  const NLEV = Math.max(2, Math.min(32, Number(K.levels) || 8));
-  // levelgamma > 1 puts more levels in the dark range, where the eye notices the steps most (1 = evenly spaced)
-  const LGAMMA = Math.max(0.25, Math.min(4, Number(K.levelgamma) || 1));
+  // "levels" and "levelgamma" were for the light in steps (before the light per vertex): they are ignored
   const ZONE = Number(K.zone) || 256;
   const LSTEP = Number(K.lightstep) || 16;
   const SAMPLES = opts.samples || 400;
@@ -537,14 +533,10 @@ function compile(text, opts = {}) {
       t[0] += contrib * L.color[0]; t[1] += contrib * L.color[1]; t[2] += contrib * L.color[2];
     }
   }
-  // tints: white plus each different light color. Each surface takes the nearest one to the hue of its light
+  // tints: white plus each different light color, for the halos of the lights (one glow cell per color)
   const tints = [[1, 1, 1]];
   for (const L of lights) {
     if (!tints.some(t => Math.hypot(t[0] - L.color[0], t[1] - L.color[1], t[2] - L.color[2]) < 0.1)) tints.push(L.color);
-  }
-  if (tints.length > 1 && !opts.atlas) {
-    warnings.push('the map has colored lights but the atlas image was not given: the light stays white');
-    tints.length = 1;
   }
   const nearestTint = (c) => {
     let best = 0, bd = Infinity;
@@ -553,14 +545,43 @@ function compile(text, opts = {}) {
   };
   const texIndex = new Map(names.map((s, i) => [s.toLowerCase(), i]));
   const unknown = new Set();
-  const meshes = new Map();            // "zone,level" -> {tris: [], uv: []}
+  const meshes = new Map();            // "zone,style" -> {tris: [], uv: [], light: [], anim: []}
+  // light at a vertex of a face: sampled 1 unit off the surface and 1 unit towards the middle of the face (so
+  // that a vertex in a corner does not test its shadow rays from inside the neighbouring wall). Cached: the
+  // vertices are shared by the pieces of a face
+  const vcache = new Map();
+  const vertexLight = (q, n, mid) => {
+    const key = q.map(x => x.toFixed(3)).join(',') + '|' + n.map(x => x.toFixed(4)).join(',') + '|' + mid.map(x => Math.round(x)).join(',');
+    let acc = vcache.get(key);
+    if (!acc) {
+      const toMid = sub(mid, q), l = len(toMid);
+      const p = add(add(q, mul(n, 1)), l > 1e-6 ? mul(toMid, Math.min(1, l) / l) : [0, 0, 0]);
+      acc = { s: [0, 0, 0], a: {} };
+      lightAt(p, n, acc);
+      vcache.set(key, acc);
+    }
+    return acc;
+  };
+  // the light of a vertex as the console takes it: RGB multipliers (1 = the texture as it is), up to LMAX.
+  // With an animated style, [steady, animated]: the light of that style goes apart (glMesh's k multiplies it each
+  // frame) and the other styles stay in the steady part. The two together are also kept under LMAX.
+  const LMAX = 1.25;
+  const lightValue = (acc, style) => {
+    const t = acc.s.slice();
+    for (const st in acc.a) if (Number(st) !== style) for (let j = 0; j < 3; j++) t[j] += acc.a[st][j];
+    const s = t.map(x => Math.min(LMAX, x / 200));
+    if (!style) return [s, null];
+    const a = acc.a[style] || [0, 0, 0];
+    return [s, a.map((x, j) => Math.max(0, Math.min(LMAX - s[j], x / 200)))];
+  };
+  // a face takes the animated style that lights it most, if it gives it at least ANIM_MIN somewhere
+  // (in light units of the map: 4 out of the 200 of normal light)
+  const ANIM_MIN = 4;
   const zoneBox = zones.map(z => {
     const ms = z.leaves.map(i => leaves[i]);
     return { min: [0, 1, 2].map(k => Math.min(...ms.map(h => h.min[k]))), max: [0, 1, 2].map(k => Math.max(...ms.map(h => h.max[k]))) };
   });
   let triTotal = 0;
-  const levels = [];
-  for (let i = 0; i < NLEV; i++) levels.push(+Math.pow((i + 1) / NLEV, LGAMMA).toFixed(3));
   // when going to the console: Quake's (x, y, z) (z up) -> (x, z, y) (y up, left-handed)
   const conv = (p) => [p[0], p[2], p[1]];
   for (const c of faces) {
@@ -592,53 +613,61 @@ function compile(text, opts = {}) {
     };
     const cx = (ti % columns) * cw, cy = Math.floor(ti / columns) * ch;
     const N = conv(c.n);
-    // data of a piece: zone and light level (null if it is hidden or on the outer side)
+    const faceMid = center(c.w);
+    // the animated style of the whole face (the same for all its pieces, so that it dims without seams): the
+    // one that gives the most light at any of its vertices, if it reaches ANIM_MIN
+    let style = 0;
+    // data of a piece: zone and the light of its vertices ([steady, animated] each; null if it is hidden or on the
+    // outer side)
     const pieceData = (w) => {
       if (area(w) < 0.01) return null;
       const m = center(w);
       const ih = leafOf(add(m, mul(c.n, 1)));
       if (!leaves[ih].inside) return null;
-      let k = 1, tint = 0, style = 0, f = 0;
-      if (!glows) {
-        // light: sum of the center and of 4 points towards the vertices
-        const acc = { s: [0, 0, 0], a: {} };
-        const samples = [m, ...w.slice(0, 4).map(q => add(m, mul(sub(q, m), 0.6)))];
-        for (const q of samples) lightAt(add(q, mul(c.n, 1)), c.n, acc);
-        const total = acc.s.slice();
-        for (const st in acc.a) for (let j = 0; j < 3; j++) total[j] += acc.a[st][j];
-        const top = Math.max(...total);
-        k = Math.min(1, top / samples.length / 200);
-        if (top > 0) tint = nearestTint(total.map(x => x / top));
-        // animated: the style that gives the most light, if it gives at least a third of it
-        let bestSt = 0, bestV = 0;
-        for (const st in acc.a) { const v = Math.max(...acc.a[st]); if (v > bestV) { bestV = v; bestSt = Number(st); } }
-        if (top > 0 && bestV / top >= 0.35) { style = bestSt; f = bestV / top < 0.75 ? 0.5 : 1; }
-      }
-      return { z: zoneOf[ih], level: Math.max(0, Math.min(NLEV - 1, Math.round(Math.pow(k, 1 / LGAMMA) * NLEV) - 1)), tint, style, f };
+      const light = glows ? w.map(() => [[1, 1, 1], null])        // "*lava": it glows on its own
+        : w.map(q => lightValue(vertexLight(q, c.n, faceMid), style));
+      return { z: zoneOf[ih], light };
     };
+    if (!glows) {
+      const best = {};
+      for (const q of c.w) {
+        const acc = vertexLight(q, c.n, faceMid);
+        for (const st in acc.a) best[st] = Math.max(best[st] || 0, ...acc.a[st]);
+      }
+      // (the corners of the face may be in shadow: the pieces' vertices count too, see below)
+      for (const tw of cut(cut([c.w], E.s, E.so, stepS, ls), E.t, E.to, stepT, lt)) for (const q of tw) {
+        const acc = vertexLight(q, c.n, faceMid);
+        for (const st in acc.a) best[st] = Math.max(best[st] || 0, ...acc.a[st]);
+      }
+      let bestV = 0;
+      for (const st in best) if (best[st] > bestV) { bestV = best[st]; style = Number(st); }
+      if (bestV < ANIM_MIN) style = 0;
+    }
     const emit = (w, d, ts, tt) => {
+      // light of each vertex of the piece (a whole cell takes it from its own corners)
+      const vl = d.light.length === w.length ? d.light : w.map(q => glows ? [[1, 1, 1], null] : lightValue(vertexLight(q, c.n, faceMid), style));
       const uvOf = (p) => {
         let u = dot(E.s, p) + E.so - ts * cw, v = dot(E.t, p) + E.to - tt * ch;
         u = Math.max(0.05, Math.min(cw - 0.05, u)); v = Math.max(0.05, Math.min(ch - 0.05, v));
         return [cx + u, cy + v];
       };
-      const key = [d.z, d.tint, d.style, d.f, d.level].join(',');
+      const key = d.z + ',' + style;
       let M = meshes.get(key);
-      if (!M) { M = { z: d.z, level: d.level, tint: d.tint, style: d.style, f: d.f, tris: [], uv: [] }; meshes.set(key, M); }
+      if (!M) { M = { z: d.z, style, tris: [], uv: [], light: [], anim: [] }; meshes.set(key, M); }
       for (let i = 1; i + 1 < w.length; i++) {
-        let a = w[0], b = w[i], e = w[i + 1];
-        const cr = cross(sub(conv(b), conv(a)), sub(conv(e), conv(a)));
+        let a = 0, b = i, e = i + 1;
+        const cr = cross(sub(conv(w[b]), conv(w[a])), sub(conv(w[e]), conv(w[a])));
         if (len(cr) < 0.01) continue;            // degenerate triangle (collinear vertices)
         // the console draws the face if (b - a) x (c - a) points towards the camera (towards the normal)
         if (dot(cr, N) < 0) { const t = b; b = e; e = t; }
-        for (const q of [a, b, e]) { M.tris.push(...conv(q)); M.uv.push(...uvOf(q)); }
+        for (const k of [a, b, e]) { M.tris.push(...conv(w[k])); M.uv.push(...uvOf(w[k])); M.light.push(...vl[k][0]); if (style) M.anim.push(...vl[k][1]); }
         triTotal++;
       }
       const bz = zoneBox[d.z];
       for (const q of w) for (let k2 = 0; k2 < 3; k2++) { bz.min[k2] = Math.min(bz.min[k2], q[k2]); bz.max[k2] = Math.max(bz.max[k2], q[k2]); }
     };
-    // first it is cut into texture cells; each cell, on the light grid. If all the pieces of a
-    // cell end up with the same light, the cell goes whole (2 triangles instead of 8)
+    // first it is cut into texture cells; each cell, on the light grid. If the light of all the pieces of a
+    // cell is (almost) the same, the cell goes whole (2 triangles instead of 8)
     for (const tw of cut(cut([c.w], E.s, E.so, cw, ls), E.t, E.to, ch, lt)) {
       if (area(tw) < 0.01) continue;
       const m = center(tw);
@@ -647,21 +676,29 @@ function compile(text, opts = {}) {
       const ds = subs.map(pieceData);
       const d0 = ds.find(d => d);
       if (!d0) continue;
-      if (ds.every(d => d && d.z === d0.z && d.level === d0.level && d.tint === d0.tint && d.style === d0.style && d.f === d0.f)) emit(tw, d0, ts, tt);
+      const flat = (d) => {
+        for (const l of d.light) for (let j = 0; j < 3; j++) {
+          if (Math.abs(l[0][j] - d0.light[0][0][j]) > 0.03) return false;
+          if (style && Math.abs(l[1][j] - d0.light[0][1][j]) > 0.03) return false;
+        }
+        return true;
+      };
+      if (ds.every(d => d && d.z === d0.z && flat(d))) emit(tw, { z: d0.z, light: [] }, ts, tt);
       else subs.forEach((w, i) => { if (ds[i]) emit(w, ds[i], ts, tt); });
     }
   }
   for (const t of unknown) warnings.push(`texture '${t}' has no cell in "textures": the first one is used`);
   // meshes of up to 20,000 triangles
   const meshList = [];
-  // sorted by zone, tint and level so that drawing changes texture and brightness as little as possible
-  for (const M of [...meshes.values()].sort((a, b) => a.z - b.z || a.tint - b.tint || a.style - b.style || a.f - b.f || a.level - b.level)) {
+  // sorted by zone and style
+  for (const M of [...meshes.values()].sort((a, b) => a.z - b.z || a.style - b.style)) {
     const n = M.tris.length / 9;
     for (let i = 0; i < n; i += 20000) {
-      meshList.push({ z: M.z, level: M.level, tint: M.tint, style: M.style, f: M.f, tris: M.tris.slice(i * 9, (i + 20000) * 9), uv: M.uv.slice(i * 6, (i + 20000) * 6) });
+      meshList.push({ z: M.z, style: M.style, tris: M.tris.slice(i * 9, (i + 20000) * 9), uv: M.uv.slice(i * 6, (i + 20000) * 6),
+        light: M.light.slice(i * 9, (i + 20000) * 9), anim: M.anim.slice(i * 9, (i + 20000) * 9) });
     }
   }
-  if (meshList.length > 400) warnings.push(`the map needs ${meshList.length} meshes (the console allows 512): consider raising "zone" or lowering "levels"`);
+  if (meshList.length > 400) warnings.push(`the map needs ${meshList.length} meshes (the console allows 512): consider raising "zone"`);
 
   // ---------- 7. light probes: the light (color and animated styles) on a grid every PROBE units, so that
   // objects can take the light of the place where they are (like Quake samples the light under its models)
@@ -724,7 +761,7 @@ function compile(text, opts = {}) {
   const entOut = points.map(e => {
     const o = conv(origin(e));
     const r = { class: e.keys.classname, x: o[0], y: o[1], z: o[2] };
-    // lights also say which tinted atlas has their color and which animated style they use (for halos)
+    // lights also say which cell of the halo image has their color and which animated style they use
     const L = lights[lightEnts.indexOf(e)];
     if (L) { r.tint = nearestTint(L.color) + 1; r.lstyle = L.style; }
     for (const [k, v] of Object.entries(e.keys)) if (k !== 'classname' && k !== 'origin') r[k] = v;
@@ -742,7 +779,6 @@ function compile(text, opts = {}) {
   s += `cells = {${names.map(luaStr).join(', ')}},\n`;
   s += `probes = {x = ${cmin[0]}, y = ${cmin[1]}, z = ${cmin[2]}, step = ${PROBE}, nx = ${pn[0]}, ny = ${pn[1]}, nz = ${pn[2]},\n` +
     `  s = {${probeS.join(',')}},\n  a = {${probeA.join(',')}}},\n`;
-  s += `levels = {${levels.join(',')}},\n`;
   s += `nodes = {${list(nodesOut)}},\n`;
   s += `leaves = {${leafZone.join(',')}},\n`;
   s += `zones = {\n${zones.map((z, i) => {
@@ -750,11 +786,16 @@ function compile(text, opts = {}) {
     return `{${list([...mn, ...mx])}, pvs = {${[...pvs[i]].sort((x, y) => x - y).map(x => x + 1).join(',')}}}`;
   }).join(',\n')}},\n`;
   const atlasName = K.atlas || 'textures';
-  const tintNames = tints.map((t, i) => i === 0 ? atlasName : `${atlasName}_tint${i + 1}`);
-  if (tints.length > 1) s += `tints = {${tintNames.map(luaStr).join(', ')}},\n`;
+  // halos: the "glow" cell of the atlas once per light color
+  const glowCell = names.findIndex(n => n.toLowerCase() === 'glow');
+  const glowName = `${atlasName}_glow`;
+  const haveGlows = glowCell >= 0 && !!opts.atlas;
+  if (glowCell >= 0 && !opts.atlas) warnings.push('the atlas image was not given: no halo image is written');
+  if (haveGlows) s += `glows = ${luaStr(glowName)},\n`;
   if (styles.size) s += `styles = {${[...styles].sort((a, b) => a[0] - b[0]).map(([id, pat]) => `[${id}] = ${luaStr(pat)}`).join(', ')}},\n`;
-  s += `meshes = {\n${meshList.map(M => `{${M.z + 1}, ${M.level + 1}, function() return {${list(M.tris)}}, {${list(M.uv)}} end` +
-    `${M.tint ? ', tint = ' + (M.tint + 1) : ''}${M.style ? ', style = ' + M.style + ', f = ' + M.f : ''}}`).join(',\n')}},\n`;
+  const light2 = (a) => a.map(x => String(Math.round(x * 100) / 100)).join(',');
+  s += `meshes = {\n${meshList.map(M => `{${M.z + 1}, function() return {${list(M.tris)}}, {${list(M.uv)}}, {${light2(M.light)}}${M.style ? ', {' + light2(M.anim) + '}' : ''} end` +
+    `${M.style ? ', style = ' + M.style : ''}}`).join(',\n')}},\n`;
   s += `brushes = {\n${brushOut.map(b => `{${list(b.out)}${b.tex ? ', tex = ' + luaStr(b.tex) : ''}}`).join(',\n')}},\n`;
   s += `entities = {\n${entOut.map(e => '{' + Object.entries(e).map(([k, v]) =>
     `${/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? k : '[' + luaStr(k) + ']'} = ${typeof v === 'number' ? num(v) : luaStr(v)}`).join(', ') + '}').join(',\n')}},\n`;
@@ -765,15 +806,19 @@ function compile(text, opts = {}) {
     zones: zones.length, pvs: +pvsAvg.toFixed(1), meshes: meshList.length, triangles: triTotal, lights: lights.length,
     tints: tints.length, styles: styles.size, probes: probeCount,
   };
-  // tinted copies of the atlas: each texel multiplied by the light color (alpha unchanged)
+  // the halo image: the glow cell tinted with each light color, side by side (alpha unchanged)
   const images = [];
-  for (let i = 1; i < tints.length; i++) {
-    const A = opts.atlas, t = tints[i], rgba = new Uint8Array(A.rgba.length);
-    for (let j = 0; j < rgba.length; j += 4) {
-      rgba[j] = Math.round(A.rgba[j] * t[0]); rgba[j + 1] = Math.round(A.rgba[j + 1] * t[1]);
-      rgba[j + 2] = Math.round(A.rgba[j + 2] * t[2]); rgba[j + 3] = A.rgba[j + 3];
-    }
-    images.push({ name: tintNames[i], w: A.w, h: A.h, rgba });
+  if (haveGlows) {
+    const A = opts.atlas, gx = (glowCell % columns) * cw, gy = Math.floor(glowCell / columns) * ch;
+    const W = cw * tints.length, rgba = new Uint8Array(W * ch * 4);
+    tints.forEach((t, i) => {
+      for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+        const s0 = ((gy + y) * A.w + gx + x) * 4, d0 = (y * W + i * cw + x) * 4;
+        rgba[d0] = Math.round(A.rgba[s0] * t[0]); rgba[d0 + 1] = Math.round(A.rgba[s0 + 1] * t[1]);
+        rgba[d0 + 2] = Math.round(A.rgba[s0 + 2] * t[2]); rgba[d0 + 3] = A.rgba[s0 + 3];
+      }
+    });
+    images.push({ name: glowName, w: W, h: ch, rgba });
   }
   return { lua: s, info, warnings, images };
 }
@@ -801,12 +846,12 @@ if (require.main === module) {
     for (const im of r.images) {
       const f = path.join(path.dirname(out), im.name + '.png');
       fs.writeFileSync(f, encodePNG(im.w, im.h, im.rgba));
-      console.log(`OK  ${path.relative(process.cwd(), f)}  tinted atlas`);
+      console.log(`OK  ${path.relative(process.cwd(), f)}  halos of the lights`);
     }
     const i = r.info;
     console.log(`OK  ${path.relative(process.cwd(), out)}  ${i.brushes} brushes, ${i.faces} faces, ${i.nodes} nodes, ${i.leaves} leaves, ` +
       `${i.zones} zones (PVS ${i.pvs} on average), ${i.meshes} meshes, ${i.triangles} triangles, ${i.lights} lights ` +
-      `(${i.tints} tints, ${i.styles} animated styles), ${i.probes} light probes, ` +
+      `(${i.tints} colors, ${i.styles} animated styles), ${i.probes} light probes, ` +
       `${(r.lua.length / 1024).toFixed(0)} KB, ${Date.now() - t0} ms`);
   } catch (e) {
     console.error('ERROR: ' + e.message);

@@ -12,12 +12,12 @@ The specification is **frozen**: it is not changed to make room for a game. Ther
 |---|---|
 | CPU | **R64 CPU at 12 MHz**: 200,000 cycles per frame at 60 fps (400,000 at 30 fps). Each instruction and each BIOS service charges its cycles (see `native/CPU.md`) |
 | RAM | **16 MB** for Lua data (tables, strings, closures) |
-| VRAM | **64 MB** for the cartridge images (4 bytes per pixel) and the meshes (40 bytes per triangle, 64 with UVs) |
+| VRAM | **64 MB** for the cartridge images (4 bytes per pixel) and the meshes (40 bytes per triangle, +24 with UVs, +12 with light per vertex, +12 with animated light) |
 | GPU | **100,000 triangles per frame** ⚠️ *provisional*, with its own budget: the CPU only pays for the draw call, not for the triangles |
 | Meshes | up to **512**, of up to **20,000 triangles** each |
 | Screen | up to **640×480** (4:3). Each game can ask for less (`-- res: 320x240`) |
 | Colors | **32-bit `0xRRGGBBAA`**: 8 bits per channel plus **alpha 0-255** with blending everywhere (2D, images, text, 3D). Light and fog in 3D |
-| 3D | z-buffer, flat per-face shading or smooth per-vertex shading (Gouraud, `glSmooth`, normals averaged across edges under 60°), perspective-correct textures with crisp pixels, linear fog per face, billboards |
+| 3D | z-buffer, flat per-face shading or smooth per-vertex shading (Gouraud, `glSmooth`, normals averaged across edges under 60°), baked RGB light per vertex in meshes (`glMkMesh` light table, 0 to 2, interpolated, plus an optional animated part scaled by `glMesh`), perspective-correct textures with crisp pixels, linear fog per face, billboards |
 | Frames | **60** per second (or 30 with `-- fps: 30`) |
 | Sound | **8 voices**: square, triangle, sawtooth, sine and noise, or a recorded sound |
 | Recorded sounds | up to **64 per cartridge** (from `.wav`), mono, 4,000 to 48,000 Hz, 8 or 16 bits, **8 MB** of samples in total |

@@ -20,7 +20,7 @@ Nothing changes from Lua: games are written the same way and use the same functi
 | Registers | up to **250 per function** (r0…r249), in a stack window of each call |
 | Constants | per function: numbers, strings, `true`/`false`/`nil` (written `k0`, `k1`…) |
 | Memory | 16 MB for Lua data: tables, strings and closures, with a garbage collector |
-| VRAM | 64 MB apart for the cartridge images (4 bytes per pixel) and the `glMkMesh` meshes |
+| VRAM | 64 MB apart for the cartridge images (4 bytes per pixel) and the `glMkMesh` meshes (40 bytes per triangle, 24 more with UV, 12 more with vertex light) |
 | GPU | **100,000 triangles per frame** (provisional value, see `SPEC.md`), with its own budget: the CPU does not pay per triangle |
 | Slowdown | if a frame goes over 200,000 cycles, the CPU pauses and continues in the next frame; if it goes over 100,000 triangles, the frame lasts as long as the GPU takes |
 

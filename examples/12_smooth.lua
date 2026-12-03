@@ -2,7 +2,10 @@
 -- author: Return64
 -- Smooth shading (Gouraud): the same piece twice on a turntable, flat on the left and with glSmooth(true)
 -- on the right. LEFT/RIGHT pick the piece, UP/DOWN move the light around it, A stops the turntable,
--- B changes the glaze.
+-- B changes the glaze and X turns the textures off and on.
+--
+-- The glazes, the wood and the floor are textures (12_smooth/clay.png, drawn by examples/tools/art.js). With
+-- glSmooth the light is blended across each triangle and applied to every texel, so textures work the same.
 --
 -- The pieces are built with glMkMesh at startup (a torus, a vase turned on a lathe and a lumpy blob)
 -- next to the console's own sphere, cylinder and cube. glSmooth averages the normals of the faces that
@@ -10,37 +13,40 @@
 
 local sin, cos, pi = math.sin, math.cos, math.pi
 
--- glazes: {base color, a darker one for stripes}
+-- glazes: the cell of their texture in clay.png, and two colors for when the textures are off
 local GLAZES = {
-  {name = "terracotta", a = 0xD8743CFF, b = 0xB0552AFF},
-  {name = "celadon",    a = 0x8CC7A8FF, b = 0x6BA88AFF},
-  {name = "cobalt",     a = 0x3E64D8FF, b = 0xE8E8F0FF},
-  {name = "gold",       a = 0xF2C14EFF, b = 0xD9A030FF},
+  {name = "terracotta", cell = 1, a = 0xD8743CFF, b = 0xB0552AFF},
+  {name = "celadon",    cell = 2, a = 0x8CC7A8FF, b = 0x6BA88AFF},
+  {name = "cobalt",     cell = 3, a = 0x3E64D8FF, b = 0xE8E8F0FF},
+  {name = "gold",       cell = 4, a = 0xF2C14EFF, b = 0xD9A030FF},
 }
+local WOOD, TILES = 5, 6     -- the other cells of clay.png
 
 -- A surface of revolution or any grid of points: p[i][j] = {x, y, z}, i around (closed), j along.
 -- Points are computed once and shared, so neighbouring triangles have exactly the same vertices
--- (glSmooth groups the corners by position).
+-- (glSmooth groups the corners by position). The texture goes once around (u) and once along (v):
+-- the last column uses u = 1, not 0, so the texture does not jump back at the seam.
 local function gridMesh(p, nu, nv, closedV, color)
-  local d = {}
-  local function tri(a, b, c, col)
-    d[#d + 1] = a[1]; d[#d + 1] = a[2]; d[#d + 1] = a[3]
-    d[#d + 1] = b[1]; d[#d + 1] = b[2]; d[#d + 1] = b[3]
-    d[#d + 1] = c[1]; d[#d + 1] = c[2]; d[#d + 1] = c[3]
+  local d, uv = {}, {}
+  local function tri(a, b, c, col, ta, tb, tc)
+    for _, q in ipairs({a, b, c}) do d[#d + 1] = q[1]; d[#d + 1] = q[2]; d[#d + 1] = q[3] end
     d[#d + 1] = col
+    for _, q in ipairs({ta, tb, tc}) do uv[#uv + 1] = q[1]; uv[#uv + 1] = q[2] end
   end
   local lastV = closedV and nv or nv - 1
   for i = 0, nu - 1 do
     local i2 = (i + 1) % nu
+    local u1, u2 = i / nu, (i + 1) / nu
     for j = 0, lastV - 1 do
       local j2 = (j + 1) % nv
+      local v1, v2 = j / lastV, (j + 1) / lastV
       local col = color(i, j)
       local a, b, c, e = p[i][j], p[i2][j], p[i2][j2], p[i][j2]
-      tri(a, c, b, col)
-      tri(a, e, c, col)
+      tri(a, c, b, col, {u1, v1}, {u2, v2}, {u2, v1})
+      tri(a, e, c, col, {u1, v1}, {u1, v2}, {u2, v2})
     end
   end
-  return d
+  return d, uv
 end
 
 local function stripes(g, every)
@@ -96,25 +102,37 @@ local function blob(g)
 end
 
 local PIECES = {
-  -- tilt: turned forward to show more of it; y: lifted so that it rests on the turntable
-  {name = "torus", build = torus, tilt = 1.0, y = 0.06},
-  {name = "vase", build = vase, tilt = 0, y = -0.08},
-  {name = "blob", build = blob, tilt = 0, y = -0.06},
-  {name = "sphere", prim = glSphere, size = 2, tilt = 0, y = -0.18},
-  {name = "cylinder", prim = glCyl, size = 1.7, tilt = 0, y = -0.33},
-  {name = "cube", prim = glCube, size = 1.5, tilt = 0, y = -0.43},
+  -- tilt: turned forward to show more of it; y: lifted so that it rests on the turntable;
+  -- rep: how many times the texture repeats around and along the piece
+  {name = "torus", build = torus, tilt = 1.0, y = 0.06, rep = {6, 2}},
+  {name = "vase", build = vase, tilt = 0, y = -0.08, rep = {4, 1}},
+  {name = "blob", build = blob, tilt = 0, y = -0.06, rep = {4, 2}},
+  {name = "sphere", prim = glSphere, size = 2, tilt = 0, y = -0.18, rep = {2, 1}},
+  {name = "cylinder", prim = glCyl, size = 1.7, tilt = 0, y = -0.33, rep = {2, 1}},
+  {name = "cube", prim = glCube, size = 1.5, tilt = 0, y = -0.43, rep = {1, 1}},
 }
 
 local sel, glaze, spin, paused, lightA, t = 1, 1, 0, false, -0.8, 0
+local textured = true
+local TEX
 local meshes = {}   -- meshes[glaze][piece]
 
 function init()
+  TEX = image("clay")
+  grid(TEX, 64, 64)
   for gi, g in ipairs(GLAZES) do
     meshes[gi] = {}
     for pi_, pc in ipairs(PIECES) do
-      if pc.build then meshes[gi][pi_] = glMkMesh(pc.build(g)) end
+      if pc.build then meshes[gi][pi_] = glMkMesh(pc.build(g)) end   -- build returns the triangles and their UVs
     end
   end
+end
+
+-- the texture of a cell repeated (ru, rv) times, or none when the textures are off
+local function useTexture(cell, ru, rv)
+  if not textured then glTexture(nil) return end
+  glTexture(TEX, cell)
+  glTexRepeat(ru, rv)
 end
 
 function update()
@@ -125,6 +143,7 @@ function update()
   if btn(DOWN) then lightA = lightA - 0.03 end
   if btnp(BTN_A) then paused = not paused end
   if btnp(BTN_B) then glaze = glaze % #GLAZES + 1 end
+  if btnp(BTN_X) then textured = not textured end
   if not paused then spin = spin + 0.012 end
 end
 
@@ -136,17 +155,20 @@ local function piece(x, smooth)
   glMove(x, -1.25, 0)
   glTurn(0, spin, 0)
   glSize(2.6, 0.14, 2.6)
+  useTexture(WOOD, 2, 1)
   glCyl(0x5A4A40FF)
   glPop()
   glPush()
   glMove(x, pc.y, 0)
   glTurn(pc.tilt, spin, 0)
+  useTexture(g.cell, pc.rep[1], pc.rep[2])
   if pc.build then glMesh(meshes[glaze][sel])
   else
     glSize(pc.size)
     pc.prim(g.a)
   end
   glPop()
+  glTexture(nil)
   glSmooth(false)
 end
 
@@ -160,7 +182,9 @@ function draw()
   glPush()
   glMove(0, -1.33, 0)
   glSize(14, 1, 8)
+  useTexture(TILES, 7, 4)
   glPlane(0x2A3142FF)
+  glTexture(nil)
   glPop()
 
   piece(-1.65, false)
@@ -172,9 +196,9 @@ function draw()
 
   text("CLAY STUDIO", 16, 12, WHITE, 3)
   local pc = PIECES[sel]
-  text(pc.name .. "  -  " .. GLAZES[glaze].name .. " glaze", 16, 42, CREAM)
+  text(pc.name .. "  -  " .. GLAZES[glaze].name .. " glaze" .. (textured and "" or "  (no textures)"), 16, 42, CREAM)
   text("FLAT", SW // 4 - 16, SH - 92, LGRAY, 2)
   text("glSmooth(true)", SW * 3 // 4 - 56, SH - 92, YELLOW, 2)
-  text("LEFT/RIGHT piece  UP/DOWN light  A turntable  B glaze", 16, SH - 22, GRAY)
+  text("LEFT/RIGHT piece  UP/DOWN light  A turntable  B glaze  X textures", 16, SH - 22, GRAY)
   text(string.format("CPU %d%%", math.floor(cpuuse() * 100)), SW - 90, 12, GRAY)
 end

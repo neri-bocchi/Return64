@@ -467,6 +467,66 @@ function fortress() {
   L.save(path.join(EX, '09_fortress', 'textures.png'));
 }
 
+// ---------- 12_smooth: glazes for the clay pieces, wood and floor tiles (3 x 2 cells of 64x64, all tileable) ----------
+function clay() {
+  const S = 64;
+  const L = new Canvas(S * 3, S * 2);
+  seed = 12;
+  const shade = (c, k) => c.map(v => Math.max(0, Math.min(255, Math.round(v * k))));
+  const mix = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
+  // put in cell n, wrapping around so that every texture repeats without seams
+  const put = (n, x, y, c) => L.set((n % 3) * S + (((Math.round(x) % S) + S) % S), Math.floor(n / 3) * S + (((Math.round(y) % S) + S) % S), c);
+  const fill = (n, f) => { for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) put(n, x, y, f(x, y)); };
+  // a wandering line (cracks, wood grain), drawn with wrapping
+  const crack = (n, x, y, steps, c, turn) => {
+    let a = rnd() * Math.PI * 2;
+    for (let i = 0; i < steps; i++) { a += (rnd() - 0.5) * turn; x += Math.cos(a); y += Math.sin(a); put(n, x, y, c); }
+  };
+
+  // 0 terracotta: clay grain with the rings left by the potter's fingers (horizontal, v runs up the piece)
+  const terra = [204, 110, 60];
+  fill(0, (x, y) => {
+    const ring = Math.sin(y / S * Math.PI * 2 * 8) * 0.06 + Math.sin(y / S * Math.PI * 2 * 3) * 0.04;
+    return shade(terra, 1 + ring + (rnd() - 0.5) * 0.1);
+  });
+  for (let i = 0; i < 40; i++) put(0, rnd() * S, rnd() * S, shade(terra, 0.75));
+  // 1 celadon: pale jade with a fine crackle in the glaze
+  const jade = [150, 200, 172];
+  fill(1, (x, y) => shade(jade, 1 + Math.sin((x + y) / S * Math.PI * 2) * 0.04 + (rnd() - 0.5) * 0.05));
+  for (let i = 0; i < 14; i++) crack(1, rnd() * S, rnd() * S, 30 + rnd() * 40, shade(jade, 0.68), 1.2);
+  // 2 cobalt: blue and white porcelain, a band of waves between two lines
+  const white = [236, 238, 244], blue = [40, 72, 176];
+  fill(2, (x, y) => {
+    const w = 32 + Math.sin(x / S * Math.PI * 2 * 2) * 7;            // the wave
+    const band = y === 14 || y === 15 || y === 48 || y === 49 || Math.abs(y - w) < 2.6 || Math.abs(y - w - 8) < 0.8;
+    const dot = (y < 10 || y > 54) && ((x % 16) - 8) ** 2 + ((y % 64 < 10 ? y : y - 59) - 5) ** 2 < 6;
+    return band || dot ? shade(blue, 1 + (rnd() - 0.5) * 0.12) : shade(white, 1 - rnd() * 0.04);
+  });
+  // 3 gold: hammered metal, a field of shallow dents
+  const gold = [242, 190, 80];
+  fill(3, () => shade(gold, 0.92 + (rnd() - 0.5) * 0.05));
+  for (let i = 0; i < 26; i++) {
+    const cx = rnd() * S, cy = rnd() * S, r = 4 + rnd() * 4;
+    for (let y = -r; y <= r; y++) for (let x = -r; x <= r; x++) {
+      const d = Math.hypot(x, y) / r;
+      if (d < 1) put(3, cx + x, cy + y, shade(gold, 0.86 + 0.34 * (1 - d) * (x - y < 0 ? 1 : 0.4)));
+    }
+  }
+  // 4 wood for the turntable: grain that runs along u
+  const wood = [120, 88, 62];
+  fill(4, (x, y) => shade(wood, 1 + Math.sin(y / S * Math.PI * 2 * 5 + Math.sin(x / S * Math.PI * 2) * 1.5) * 0.12 + (rnd() - 0.5) * 0.08));
+  for (let i = 0; i < 10; i++) { const y = rnd() * S; for (let x = 0; x < S; x++) put(4, x, y + Math.sin(x / S * Math.PI * 2) * 2, shade(wood, 0.72)); }
+  // 5 floor: dark slate tiles (2 x 2 per cell) with grout
+  const slate = [46, 52, 70];
+  fill(5, (x, y) => {
+    const gx = x % 32, gy = y % 32;
+    if (gx === 0 || gy === 0) return [30, 33, 44];
+    const k = ((x >> 5) + (y >> 5)) % 2 ? 1.06 : 0.96;
+    return shade(slate, k + (rnd() - 0.5) * 0.06 + (gx === 1 || gy === 1 ? 0.12 : 0));
+  });
+  L.save(path.join(EX, '12_smooth', 'clay.png'));
+}
+
 hero();
 blocks();
 textures();
@@ -476,3 +536,4 @@ items();
 bounceFont();
 knight();
 fortress();
+clay();

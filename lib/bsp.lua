@@ -14,11 +14,10 @@
 --  * the map brings a BSP tree: with a few comparisons we know which zone the camera is in;
 --  * each zone knows which other zones can be seen from it (the PVS). Those are drawn, and of them only the
 --    ones inside the field of view and closer than the maximum distance;
---  * light comes baked: each zone has one mesh per light level, and each level is drawn with
---    glLight(0, 0, 0) and glAmbient(level), so the shading does not depend on the direction of the faces;
---  * colored light: each mesh uses one of the tinted copies of the atlas (d.tints) that tools/map.js writes
---    for each light color, and animated lights (d.styles: letters a-z, m = normal, 10 per second) change the
---    glAmbient of the meshes they light every frame;
+--  * light comes baked, with its color, at the vertices of the faces: the meshes are made with a light table
+--    (glMkMesh(tris, uv, light)) and the console blends it across each triangle. Animated lights (d.styles:
+--    letters a-z, m = normal, 10 per second) go in a light table of their own (glMkMesh's 4th argument) and only
+--    that part changes every frame (glMesh(id, nil, brightness)), so a light that goes out leaves the rest as it was;
 --  * collisions use the original brushes (convex solids), expanded by the body's box, like
 --    Quake's "hulls". A movement is a trace of a box against those solids.
 --
@@ -40,10 +39,10 @@
 --                                   with gravity, friction, steps up to half a meter, slopes and jumping
 --   world:entities([class])         the map entities (lights, items...), with x, y, z in meters
 --                                   and yaw in radians (from the "angle" key); lights also carry tint
---                                   (their tinted atlas) and lstyle (their animated style)
+--                                   (the cell of their color in the halo image) and lstyle (their animated style)
 --   world:lightAt(x, y, z)          the baked light at a point (r, g, b from 0 to 1), animated lights included
 --   world:style(id)                 current value of an animated light style (1 = normal)
---   world:glow(x, y, z, size, tint) draws a light halo with the color of a tint (needs a "glow" atlas cell)
+--   world:glow(x, y, z, size, tint) draws a light halo with the color of a light (needs a "glow" atlas cell)
 --   world:surfaces(tex)             tops of the brushes with a special texture, e.g. the lava
 --   world:zoneDrawn(z)              true if zone z was drawn by the last world:draw (to skip unseen effects)
 --   bsp.config{gravity = 25, ...}   changes the physics (see PHYS, below)
@@ -77,18 +76,16 @@ function bsp.load(d, op)
   local m = setmetatable({}, World)
   m.fov = op.fov or 60
   m.far = op.far or 40
+  if d.levels then error("bsp.load: this map.lua has the light in levels: run tools/map.js again", 2) end
   m.atlas = image(d.atlas)
-  m.levels = d.levels
-  -- colored light: one tinted copy of the atlas per light color (tools/map.js writes them)
-  m.tints = {}
-  for i, name in ipairs(d.tints or {d.atlas}) do
-    m.tints[i] = image(name)
-    if not m.tints[i] then error("bsp.load: missing image '" .. name .. "' (run tools/map.js again)", 2) end
-  end
-  -- the atlas cells, so that billboards can use them (the "glow" cell draws the light halos)
+  grid(m.atlas, d.cw or 32, d.ch or d.cw or 32)
+  -- the atlas cells by name, and the halos: the "glow" cell once per light color (tools/map.js writes them)
   m.cells = {}
   for i, name in ipairs(d.cells or {}) do m.cells[name] = i end
-  for i = 1, #m.tints do grid(m.tints[i], d.cw or 32, d.ch or d.cw or 32) end
+  if d.glows then
+    m.glows = image(d.glows)
+    grid(m.glows, d.cw or 32, d.ch or d.cw or 32)
+  end
   -- light probes: light (color and animated style) on a grid, in meters
   local P = d.probes
   if P then
@@ -115,10 +112,11 @@ function bsp.load(d, op)
     m.zones[i] = {z[1] * s, z[2] * s, z[3] * s, z[4] * s, z[5] * s, z[6] * s, pvs = z.pvs, meshes = {}}
     m.all[i] = i
   end
-  -- meshes: coordinates to meters and uv from atlas pixels to 0..1
+  -- meshes: coordinates to meters and uv from atlas pixels to 0..1; the light goes as it comes
   local iw, ih = 1 / d.aw, 1 / d.ah
   for _, e in ipairs(d.meshes) do
-    local t, u = e[3]()
+    local t, u, light, anim = e[2]()
+    e[2] = false                       -- the function (and its numbers) is no longer needed: it frees that RAM
     local tris, uv = {}, {}
     local n = 0
     for i = 1, #t, 9 do
@@ -131,11 +129,8 @@ function bsp.load(d, op)
     for i = 1, #u, 2 do uv[i], uv[i + 1] = u[i] * iw, u[i + 1] * ih end
     local zm = m.zones[e[1]].meshes
     local k = #zm
-    zm[k + 1] = e[2]                   -- light level
-    zm[k + 2] = glMkMesh(tris, uv)     -- id
-    zm[k + 3] = e.tint or 1            -- tinted atlas
-    zm[k + 4] = e.style or 0           -- animated style (0: steady)
-    zm[k + 5] = e.f or 0               -- how much of its light comes from the animated style
+    zm[k + 1] = glMkMesh(tris, uv, light, anim)   -- id (anim: the light of its animated style, apart)
+    zm[k + 2] = e.style or 0                      -- animated style (0: steady)
   end
   -- brushes for collisions: box and planes (normal, distance)
   m.brushes, m.grid = {}, {}
@@ -208,12 +203,11 @@ function World:lightAt(x, y, z)
   return min(1, r * k), min(1, g * k), min(1, b * k)
 end
 
--- draws a light halo: the "glow" cell of the atlas tinted with the color of tint number "tint"
--- (light entities carry it in e.tint) as a billboard of "size" meters. Draw them after the world, far to near.
+-- draws a light halo: the "glow" cell of the atlas with the color number "tint" (light entities carry it in
+-- e.tint; 1 is white) as a billboard of "size" meters. Draw them after the world, far to near.
 function World:glow(x, y, z, size, tint)
-  local cell = self.cells.glow
-  if not cell then return end
-  glTile(self.tints[tint or 1] or self.tints[1], cell, x, y, z, size)
+  if not self.glows then return end
+  glTile(self.glows, tint or 1, x, y, z, size)
 end
 
 -- the top of every brush whose special texture is "tex" (for example "*lava"): {x0, y0, z0, x1, y1, z1} in meters
@@ -294,26 +288,18 @@ function World:draw(ex, ey, ez, tx, ty, tz)
   local now = self.styleNow
   local step = floor(time() * 10)
   for id, v in pairs(self.styles) do now[id] = v[step % #v + 1] end
-  -- the meshes come sorted by tint and level: texture and brightness change only when needed
+  -- the light is in the meshes: only the ones lit by an animated light change their brightness
   local meshes = 0
-  glLight(0, 0, 0)
-  local lev, tints = self.levels, self.tints
-  local curTint, curAmb = -1, -1
+  glTexture(self.atlas)
   for i = 1, np do
     local zm = pass[i].meshes
-    for k = 1, #zm, 5 do
-      local tint, st = zm[k + 2], zm[k + 3]
-      if tint ~= curTint then glTexture(tints[tint]); curTint = tint end
-      local a = lev[zm[k]]
-      if st > 0 then local f = zm[k + 4]; a = a * (1 - f + f * now[st]) end
-      if a ~= curAmb then glAmbient(a); curAmb = a end
-      glMesh(zm[k + 1])
+    for k = 1, #zm, 2 do
+      local st = zm[k + 1]
+      if st > 0 then glMesh(zm[k], nil, now[st]) else glMesh(zm[k]) end
       meshes = meshes + 1
     end
   end
   glTexture(nil)
-  glLight(-0.5, 1, -0.6)
-  glAmbient(0.35)
   return np, meshes
 end
 

@@ -19,7 +19,7 @@ void audio_stop(Audio *a, uint32_t id);    /* stops that sfx; 0 = all of them */
 void audio_mix(Audio *a, float *out, int n);
 
 typedef struct lua_State lua_State;
-typedef struct { float *t, *uv, *sn; uint32_t *cols; int n, img; } UserMesh;   /* cols: pixel per triangle; img: own texture (glModel), 0 = none; sn: smooth normals (glSmooth) */
+typedef struct { float *t, *uv, *sn; uint32_t *cols; uint8_t *light, *anim; int n, img; } UserMesh;   /* cols: pixel per triangle; img: own texture (glModel), 0 = none; sn: smooth normals (glSmooth); light: vertex light (9 bytes per triangle, see gpu_draw_lit); anim: its animated part (the same) or NULL */
 
 typedef struct Console {
   Cart *cart;

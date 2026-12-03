@@ -190,8 +190,10 @@
         glTexRepeat: (u, v) => { g.setTexRepeat(u, v); },
         glLine: (a, b, c, d, e, f, col) => { g.line3(a, b, c, d, e, f, col); },
         glSpr: (id, x, y, z, s) => { g.spr3(id, x, y, z, s); },
-        glMkMesh: (d, uv) => g.mkmesh(tableArray(d, 'mkmesh'), uv === undefined ? null : tableArray(uv, 'mkmesh (uv)')) + 1,
-        glMesh: (id, c) => { g.mesh(num(id, 0) - 1, c); },
+        glMkMesh: (d, uv, light, anim) => g.mkmesh(tableArray(d, 'mkmesh'), uv === undefined || uv === null ? null : tableArray(uv, 'mkmesh (uv)'),
+          light === undefined || light === null ? null : tableArray(light, 'mkmesh (light)'),
+          anim === undefined || anim === null ? null : tableArray(anim, 'mkmesh (animated light)')) + 1,
+        glMesh: (id, c, k) => { g.mesh(num(id, 0) - 1, c, k); },
         glModel: (name, op) => {
           const o = {};
           if (op instanceof Lua.LuaTable) {

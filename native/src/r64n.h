@@ -30,9 +30,9 @@
 #define RAM_LIMIT (16u * 1024 * 1024)
 #define VRAM_LIMIT (64u * 1024 * 1024)    /* cartridge images and glMkMesh meshes */
 #define ROM_MAX_BYTES (16u * 1024 * 1024) /* maximum size of a cartridge (larger ones do not build or load) */
-/* VRAM taken by a mesh: 9 floats + 1 color (4 bytes) per triangle, and 6 more floats if it has UV.
- * Images: 4 bytes per pixel */
-#define MESH_BYTES(n, uv) ((size_t)(n) * 40 + ((uv) ? (size_t)(n) * 24 : 0))
+/* VRAM taken by a mesh: 9 floats + 1 color (4 bytes) per triangle, 6 more floats if it has UV and 12 bytes if it has
+ * vertex light (r, g, b of each corner). Images: 4 bytes per pixel */
+#define MESH_BYTES(n, uv, light) ((size_t)(n) * 40 + ((uv) ? (size_t)(n) * 24 : 0) + (size_t)(n) * 12 * (size_t)(light))
 #define IMG_BYTES(npx) ((size_t)(npx) * 4)
 
 /* ---------------- .r64 cartridge (format shared with the web version) ----------------

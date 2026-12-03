@@ -556,14 +556,21 @@ static int f_glMkMesh(lua_State *L) {
   int nt = (int)(n / 10);
   if (nt > MAX_MESH_TRIS) return luaL_error(L, "glMkMesh: too many triangles (max %d)", MAX_MESH_TRIS);
   if (c->nmeshes >= MAX_MESHES) return luaL_error(L, "glMkMesh: too many meshes (max %d)", MAX_MESHES);
-  size_t bytes = MESH_BYTES(nt, lua_istable(L, 2));
+  const int has_light = lua_istable(L, 3);
+  if (has_light && luaL_len(L, 3) != (lua_Integer)nt * 9)
+    return luaL_error(L, "glMkMesh: the light table must have 9 numbers per triangle (%d), it has %d", nt * 9, (int)luaL_len(L, 3));
+  const int has_anim = lua_istable(L, 4);
+  if (has_anim && !has_light) return luaL_error(L, "glMkMesh: the animated light table needs a light table");
+  if (has_anim && luaL_len(L, 4) != (lua_Integer)nt * 9)
+    return luaL_error(L, "glMkMesh: the animated light table must have 9 numbers per triangle (%d), it has %d", nt * 9, (int)luaL_len(L, 4));
+  size_t bytes = MESH_BYTES(nt, lua_istable(L, 2), has_light + has_anim);
   if (c->vram_used + bytes > VRAM_LIMIT) {
     char m[160];
     snprintf(m, sizeof m, "glMkMesh: out of VRAM (%.1f of %u MB used, the mesh needs %.1f MB)", c->vram_used / 1048576.0, VRAM_LIMIT >> 20, bytes / 1048576.0);
     return luaL_error(L, "%s", m);
   }
   UserMesh *m = &c->meshes[c->nmeshes];
-  m->n = nt; m->t = malloc(sizeof(float) * 9 * nt); m->cols = malloc(sizeof(uint32_t) * (size_t)nt); m->uv = NULL; m->sn = NULL; m->img = 0;
+  m->n = nt; m->t = malloc(sizeof(float) * 9 * nt); m->cols = malloc(sizeof(uint32_t) * (size_t)nt); m->uv = NULL; m->sn = NULL; m->light = NULL; m->anim = NULL; m->img = 0;
   for (int i = 0; i < nt; i++) {
     for (int j = 0; j < 10; j++) {
       lua_rawgeti(L, 1, i * 10 + j + 1);
@@ -577,6 +584,20 @@ static int f_glMkMesh(lua_State *L) {
     if (luaL_len(L, 2) != (lua_Integer)nt * 6) { free(m->t); free(m->cols); return luaL_error(L, "glMkMesh: the UV table must have 6 numbers per triangle"); }
     m->uv = malloc(sizeof(float) * 6 * nt);
     for (int i = 0; i < nt * 6; i++) { lua_rawgeti(L, 2, i + 1); m->uv[i] = (float)lua_tonumber(L, -1); lua_pop(L, 1); }
+  }
+  /* vertex light (and its animated part): r, g, b of each corner, 0 to 2, kept in 8 bits (q / 127.5) */
+  for (int a = 0; a < 2; a++) {
+    if (!(a ? has_anim : has_light)) continue;
+    uint8_t *q = malloc((size_t)nt * 9);
+    for (int i = 0; i < nt * 9; i++) {
+      lua_rawgeti(L, 3 + a, i + 1);
+      double v = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : 0;
+      if (!(v > 0)) v = 0;
+      if (v > 2) v = 2;
+      q[i] = (uint8_t)floor(v * 127.5 + 0.5);
+      lua_pop(L, 1);
+    }
+    if (a) m->anim = q; else m->light = q;
   }
   c->vram_used += bytes;
   c->nmeshes++;
@@ -592,7 +613,14 @@ static int f_glMesh(lua_State *L) {
   Gpu *g = &c->gpu;
   int on = g->tex_on, rx = g->trx, ry = g->try_, rw = g->trw, rh = g->trh, p2 = g->tpow2; const GpuImage *tx = g->tex; float ru = g->tru, rv = g->trv;
   if (m->img) { char err[160]; gpu_texture(g, m->img, 0, err); }
-  if (lua_type(L, 2) == LUA_TNUMBER) gpu_draw(g, m->t, m->uv, m->n, color(L, 2, 0), NULL, &m->sn);
+  if (m->light) {   /* baked light: k (0 to 4) multiplies it, or only its animated part if there is one */
+    double k = lua_type(L, 3) == LUA_TNUMBER ? lua_tonumber(L, 3) : 1;
+    if (!(k > 0)) k = k == k ? 0 : 1;
+    if (k > 4) k = 4;
+    if (lua_type(L, 2) == LUA_TNUMBER) gpu_draw_lit(g, m->t, m->uv, m->n, color(L, 2, 0), NULL, m->light, m->anim, (float)k);
+    else gpu_draw_lit(g, m->t, m->uv, m->n, 0, m->cols, m->light, m->anim, (float)k);
+  }
+  else if (lua_type(L, 2) == LUA_TNUMBER) gpu_draw(g, m->t, m->uv, m->n, color(L, 2, 0), NULL, &m->sn);
   else gpu_draw(g, m->t, m->uv, m->n, 0, m->cols, &m->sn);
   if (m->img) { g->tex_on = on; g->tex = tx; g->trx = rx; g->try_ = ry; g->trw = rw; g->trh = rh; g->tpow2 = p2; g->tru = ru; g->trv = rv; }
   return 0;
@@ -627,7 +655,7 @@ static int f_glModel(lua_State *L) {
     else if (has_height) scale = mo->size[1] > 0 ? height / mo->size[1] : 1;
   } else if (!lua_isnoneornil(L, 2)) return luaL_error(L, "glModel: the options go in a table, for example {height = 1.8}");
   if (c->nmeshes + mo->frames > MAX_MESHES) return luaL_error(L, "glModel: too many meshes (max %d)", MAX_MESHES);
-  size_t bytes = MESH_BYTES(mo->nt, mo->uv != NULL) * (size_t)mo->frames;
+  size_t bytes = MESH_BYTES(mo->nt, mo->uv != NULL, 0) * (size_t)mo->frames;
   if (c->vram_used + bytes > VRAM_LIMIT) {
     char m[160];
     snprintf(m, sizeof m, "glModel: out of VRAM (%.1f of %u MB used, the model needs %.1f MB)", c->vram_used / 1048576.0, VRAM_LIMIT >> 20, bytes / 1048576.0);
@@ -638,7 +666,7 @@ static int f_glModel(lua_State *L) {
   int first = c->nmeshes + 1;
   for (int f = 0; f < mo->frames; f++) {
     UserMesh *m = &c->meshes[c->nmeshes++];
-    m->n = mo->nt; m->img = img; m->sn = NULL;
+    m->n = mo->nt; m->img = img; m->sn = NULL; m->light = NULL; m->anim = NULL;
     m->t = malloc(sizeof(float) * 9 * (size_t)mo->nt);
     model_frame(mo, f, scale, rotate, m->t);
     m->cols = malloc(sizeof(uint32_t) * (size_t)mo->nt);   /* the model's palette colors */
@@ -1035,7 +1063,7 @@ void console_free(Console *c) {
   }
   free(c->cmap);
   for (int i = 0; i < 256; i++) { free(c->sprite_px[i]); free(c->sprite_idx[i]); }
-  for (int i = 0; i < c->nmeshes; i++) { free(c->meshes[i].t); free(c->meshes[i].uv); free(c->meshes[i].cols); free(c->meshes[i].sn); }
+  for (int i = 0; i < c->nmeshes; i++) { free(c->meshes[i].t); free(c->meshes[i].uv); free(c->meshes[i].cols); free(c->meshes[i].sn); free(c->meshes[i].light); free(c->meshes[i].anim); }
   free(c->vram);
   gpu_free(&c->gpu);
 }

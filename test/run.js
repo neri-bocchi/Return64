@@ -751,29 +751,52 @@ ${box(0, 512, 0, 512, 544, 192)}
     const r = mapTool.compile(fs.readFileSync(path.join(dir, 'fortress.map'), 'utf8'), { atlas });
     const again = 'regenerate with: node tools/map.js examples/09_fortress/fortress.map';
     if (r.lua !== fs.readFileSync(path.join(dir, 'map.lua'), 'utf8')) throw new Error(again);
-    // the tinted atlases for the colored lights
-    if (r.images.length !== 3) throw new Error('expected 3 tinted atlases, got ' + r.images.length);
+    // the halo image (the glow cell once per light color) and the light per vertex in the meshes
+    eq([r.images.length, r.images[0].name, r.info.tints], [1, 'textures_glow', 4]);
+    if (/levels =|tints =/.test(r.lua)) throw new Error('the light in levels is still there');
     for (const im of r.images) {
       const f = decodePNG(fs.readFileSync(path.join(dir, im.name + '.png')));
       if (f.w !== im.w || f.h !== im.h || !f.rgba.every((v, i) => v === im.rgba[i])) throw new Error(im.name + '.png: ' + again);
     }
   });
   check('map: colored and animated lights', () => {
-    const atlas = { w: 2, h: 1, rgba: Uint8Array.from([200, 100, 50, 255, 0, 0, 0, 0]) };
+    // an atlas of 2 cells: stone and a glow cell for the halos
+    const atlas = { w: 2, h: 1, rgba: Uint8Array.from([200, 100, 50, 255, 100, 200, 250, 128]) };
     const lit = (extra) => room(false).replace('"light" "300"', '"light" "300" ' + extra);
-    // white light: a single tint, no styles
+    const withGlow = (t) => t.replace('"textures" "stone"', '"textures" "stone,glow"').replace('"classname" "worldspawn"', '"classname" "worldspawn" "cell" "1"');
+    // the light of the vertices of the meshes: {r, g, b, ...} 9 per triangle, after the triangles and the uv
+    const vertexLight = (lua) => {
+      const out = [];
+      for (const m of lua.matchAll(/\}, \{[^{}]*\}, \{([^{}]*)\} end/g)) if (m[1] !== undefined) out.push(...m[1].split(',').map(Number));
+      return out;
+    };
+    // white light: the same on the 3 channels, brighter near the lamp; no halo image without a glow cell
     let r = mapTool.compile(lit(''), { atlas });
     eq([r.info.tints, r.info.styles, r.images.length], [1, 0, 0]);
-    // red light: a second tint, a red copy of the atlas (alpha unchanged) and meshes that use it
+    let L = vertexLight(r.lua);
+    if (!L.length || L.length % 9) throw new Error('no light per vertex: ' + L.length);
+    for (let i = 0; i < L.length; i += 3) if (L[i] !== L[i + 1] || L[i] !== L[i + 2]) throw new Error('white light with color');
+    if (Math.max(...L) - Math.min(...L) < 0.2) throw new Error('the light does not change across the room');
+    // red light: only the red channel grows (the minimum light of the map is white)
     r = mapTool.compile(lit('"_color" "255 0 0"'), { atlas });
-    eq([r.info.tints, r.images[0].name, Array.from(r.images[0].rgba)], [2, 'textures_tint2', [200, 0, 0, 255, 0, 0, 0, 0]]);
-    if (!/tint = 2/.test(r.lua) || !/tints = \{"textures", "textures_tint2"\}/.test(r.lua)) throw new Error('meshes without tint');
-    // without the atlas, colored light falls back to white with a warning
-    r = mapTool.compile(lit('"_color" "1 0 0"'));
-    if (r.info.tints !== 1 || !r.warnings.some(w => /colored lights/.test(w))) throw new Error(JSON.stringify(r.warnings));
+    L = vertexLight(r.lua);
+    if (!L.some((v, i) => i % 3 === 0 && v > L[i + 1] + 0.2)) throw new Error('the red light is not red');
+    // the halos: the glow cell once per light color (white and red), alpha unchanged
+    r = mapTool.compile(withGlow(lit('"_color" "255 0 0"')), { atlas });
+    eq([r.info.tints, r.images[0].name, Array.from(r.images[0].rgba)], [2, 'textures_glow', [100, 200, 250, 128, 100, 0, 0, 128]]);
+    if (!/glows = "textures_glow"/.test(r.lua) || !/tint = 2/.test(r.lua)) throw new Error('halo image or light tint missing');
+    // without the atlas there is no halo image, with a warning
+    r = mapTool.compile(withGlow(lit('')));
+    if (r.images.length || !r.warnings.some(w => /halo/.test(w))) throw new Error(JSON.stringify(r.warnings));
     // style 2 and a custom pattern
     r = mapTool.compile(lit('"style" "2"'), { atlas });
-    if (r.info.styles !== 1 || !/styles = \{\[2\] = "ghij/.test(r.lua) || !/style = 2, f = 1/.test(r.lua)) throw new Error('style 2 missing');
+    if (r.info.styles !== 1 || !/styles = \{\[2\] = "ghij/.test(r.lua) || !/style = 2\}/.test(r.lua)) throw new Error('style 2 missing');
+    // its light goes apart, per vertex: the steady part is only the minimum light, the animated one changes
+    const m2 = /\}, \{([^{}]*)\}, \{([^{}]*)\} end, style = 2/.exec(r.lua);
+    if (!m2) throw new Error('no animated light table');
+    const S = m2[1].split(',').map(Number), A = m2[2].split(',').map(Number);
+    if (S.length !== A.length || Math.max(...S) - Math.min(...S) > 0.01) throw new Error('animated light in the steady part');
+    if (Math.max(...A) - Math.min(...A) < 0.2) throw new Error('the animated light does not change across the room');
     r = mapTool.compile(lit('"pattern" "azaz"'), { atlas });
     if (!/\[32\] = "azaz"/.test(r.lua)) throw new Error('custom pattern missing');
     r = mapTool.compile(lit('"style" "9"'), { atlas });
@@ -1020,6 +1043,72 @@ check('smooth: test/smooth.lua matches test/smooth.png (shared with the native v
   m.runFrames(1);
   if (m.error) throw m.error;
   samePNG(m, path.join(__dirname, 'smooth.png'));
+});
+
+// ---------- light per vertex (glMkMesh with a light table) ----------
+// a quad facing the camera from (-1,-1) to (1,1) with the light of its 4 corners (lower-left, lower-right, upper-right,
+// upper-left), as glMkMesh data + light, in Lua
+const VL_QUAD = `local function Q(c, l1, l2, l3, l4)
+  local d = {-1,-1,0, -1,1,0, 1,1,0, c, -1,-1,0, 1,1,0, 1,-1,0, c}
+  local lt = {}
+  for _, l in ipairs({l1, l4, l3, l1, l3, l2}) do for k = 1, 3 do lt[#lt + 1] = l[k] end end
+  return d, lt
+end
+`;
+function vlShot(init, body) {
+  const images = loadImageDir(path.join(__dirname, 'vlight'), R64);
+  const { m } = rgbaRun(`${VL_QUAD}C = image("checker")\n${init}\nfunction draw() cls(BLACK) glCam(0, 0, -4, 0, 0, 0) ${body} end`, 1, images);
+  return m;
+}
+const vlPx = (m, x, y) => { const p = m.gpu.pixels, i = (y * m.gpu.w + x) * 4; return [p[i], p[i + 1], p[i + 2]]; };
+check('vertex light: the light table and its VRAM', () => {
+  const e = (() => { try { vlShot('local d, lt = Q(WHITE, {1,1,1}, {1,1,1}, {1,1,1}, {1,1,1}) table.remove(lt) M = glMkMesh(d, nil, lt)', ''); } catch (x) { return x; } })();
+  eq(/the light table must have 9 numbers per triangle \(18\), it has 17/.test(String(e && e.message)), true);
+  const g = new R64.GPU(64, 64), v0 = g.vramUsed;
+  g.mkmesh([0, 0, 0, 0, 1, 0, 1, 0, 0, 0xFFFFFFFF], null, null);
+  const v1 = g.vramUsed;
+  g.mkmesh([0, 0, 0, 0, 1, 0, 1, 0, 0, 0xFFFFFFFF], [0, 0, 0, 1, 1, 0], [1, 1, 1, 1, 1, 1, 1, 1, 1]);
+  eq([v1 - v0, g.vramUsed - v1], [40, 76]);
+  // quantized on creation: q = floor(clamp(v, 0, 2) * 127.5 + 0.5)
+  eq(Array.from(g.meshes[1].light), [128, 128, 128, 128, 128, 128, 128, 128, 128]);
+  g.mkmesh([0, 0, 0, 0, 1, 0, 1, 0, 0, 0xFFFFFFFF], null, [-1, 0.5, 3, 'x', 1.999, 0.004, 0, 0, 0]);
+  eq(Array.from(g.meshes[2].light), [0, 64, 255, 0, 255, 1, 0, 0, 0]);
+});
+check('vertex light: glLight, glAmbient, glLit and glSmooth do not apply; k scales; overbright clamps', () => {
+  const init = 'local d, lt = Q(WHITE, {1,0.5,0.2}, {0.2,1,0.5}, {2,2,2}, {0.5,0.2,1}) M = glMkMesh(d, nil, lt)';
+  const a = vlShot(init, 'glMesh(M)'), b = vlShot(init, 'glLight(1, -1, 0) glAmbient(0) glLit(false) glSmooth(true) glMesh(M)');
+  eq(Buffer.from(a.gpu.pixels).equals(Buffer.from(b.gpu.pixels)), true);
+  // k = 0: black; k = 2: brighter
+  const z = vlShot(init, 'glMesh(M, nil, 0)');
+  eq(vlPx(z, 320, 240), [0, 0, 0]);
+  const red = vlShot('local d, lt = Q(WHITE, {1,0,0}, {1,0,0}, {1,0,0}, {1,0,0}) M = glMkMesh(d, nil, lt)', 'glMesh(M)');
+  eq(vlPx(red, 320, 240), [255, 0, 0]);     // colored light tints a white triangle (q 128 / 127.5 > 1: clamped to 255)
+  const half = vlShot('local d, lt = Q(WHITE, {0.5,0.5,0.5}, {0.5,0.5,0.5}, {0.5,0.5,0.5}, {0.5,0.5,0.5}) M = glMkMesh(d, nil, lt)', 'glMesh(M)');
+  const hp = vlPx(half, 320, 240);
+  eq(hp, [128, 128, 128]);                  // q 64: 255 * 64 / 127.5 = 128.0
+  const dbl = vlShot('local d, lt = Q(WHITE, {0.5,0.5,0.5}, {0.5,0.5,0.5}, {0.5,0.5,0.5}, {0.5,0.5,0.5}) M = glMkMesh(d, nil, lt)', 'glMesh(M, nil, 4)');
+  eq(vlPx(dbl, 320, 240), [255, 255, 255]); // 0.5 * 4 = 2: overbright, clamped
+  // the brightness is ignored by meshes without light
+  const plain = 'M = glMkMesh({-1,-1,0, -1,1,0, 1,1,0, WHITE, -1,-1,0, 1,1,0, 1,-1,0, WHITE})';
+  eq(Buffer.from(vlShot(plain, 'glMesh(M, nil, 0)').gpu.pixels).equals(Buffer.from(vlShot(plain, 'glMesh(M)').gpu.pixels)), true);
+});
+check('vertex light: textured, fogged and near-clipped', () => {
+  const init = 'local d, lt = Q(WHITE, {1,0.5,0.2}, {0.2,1,0.5}, {2,2,2}, {0.5,0.2,1}) M = glMkMesh(d, {0,0, 0,1, 1,1, 0,0, 1,1, 1,0}, lt)';
+  const tx = vlShot(init, 'glTexture(C) glMesh(M) glTexture(nil)'), un = vlShot(init, 'glMesh(M)');
+  eq(Buffer.from(tx.gpu.pixels).equals(Buffer.from(un.gpu.pixels)), false);
+  const fog = vlShot(init, 'glFog(1, 5, rgb(0, 0, 255)) glMesh(M)');
+  eq(Buffer.from(fog.gpu.pixels).equals(Buffer.from(un.gpu.pixels)), false);
+  vlShot(init, 'glCam(0, 0, -0.5, 0, 0, 1) glSize(3) glMesh(M) glTexture(C) glMesh(M) glTexture(nil)');   // the camera is almost on it
+  vlShot(init, 'glCam(0, 0, 0.01, 0, 0, 1) glCull(false) glTurn(0, 1.4, 0) glMesh(M) glTexture(C) glMesh(M, 0xFF000080, 2)');
+});
+check('vertex light: test/vlight.lua matches test/vlight.png (shared with the native version)', () => {
+  const src = fs.readFileSync(path.join(__dirname, 'vlight.lua'), 'utf8');
+  const images = loadImageDir(path.join(__dirname, 'vlight'), R64);
+  const m = new R64.Machine({ onLog: () => {}, onError: () => {} });
+  m.load(R64.decodeROM(R64.encodeROM(R64.compile(src, { images }))));
+  m.runFrames(1);
+  if (m.error) throw m.error;
+  samePNG(m, path.join(__dirname, 'vlight.png'));
 });
 
 // ---------- recorded sounds (.wav) ----------

@@ -15,8 +15,8 @@
   const MAX_MESHES = 512;
   const MAX_MESH_TRIS = 20000;
   const VRAM_LIMIT = 64 * 1024 * 1024;   // cartridge images + meshes (same as the native version)
-  // VRAM per mesh triangle: 40 bytes (64 with UV)
-  const meshBytes = (n, uv) => n * (40 + (uv ? 24 : 0));
+  // VRAM per mesh triangle: 40 bytes, +24 with UV, +12 with light per vertex, +12 with animated light
+  const meshBytes = (n, uv, light, anim) => n * (40 + (uv ? 24 : 0) + (light ? 12 : 0) + (anim ? 12 : 0));
   const MSTACK = 32;
   const TEX_TABLE = 80;   // maximum colors of an image for the indexed texture path
 
@@ -189,7 +189,8 @@
       this.tcK = new Int32Array(256); this.tcV = new Int32Array(256); this.tcG = new Uint32Array(256); this.tcGen = 0;
       this.texTbl = new Int32Array(TEX_TABLE);
       this.vnCache = new WeakMap();   // mesh triangles (Float32Array) -> smooth vertex normals (see vnormals)
-      this.vn = new Float64Array(9);  // world normals of the 3 corners of the triangle being drawn smooth   // colors of an indexed texture, lit and fogged for the current triangle
+      this.vn = new Float64Array(9);
+      this.vl = new Float64Array(9);  // light of the 3 corners (r, g, b each) of the triangle being drawn with light per vertex  // world normals of the 3 corners of the triangle being drawn smooth   // colors of an indexed texture, lit and fogged for the current triangle
       this.tex = null;
       // WebGL renderer (glr.js): when attached, fb is a transparent 2D layer and bands marks its rows with something drawn
       this.hw = null; this.dirty2d = false;
@@ -734,18 +735,35 @@
         c, uv, 0);
     }
 
-    // c: color in framebuffer format, or colors: one per triangle (Int32Array in framebuffer format)
-    drawTris(t, c, colors, uv) {
+    // c: color in framebuffer format, or colors: one per triangle (Int32Array in framebuffer format).
+    // light (meshes with light per vertex): Uint8Array with 9 quantized values per triangle (q / 127.5 = light),
+    // multiplied by lk; then glLit, glLight, glAmbient and glSmooth do not apply. anim (animated light, same format):
+    // if there is one, the light is light + anim * lk instead.
+    drawTris(t, c, colors, uv, light, lk, anim) {
       this.sent += t.length / 9;
       if (this.hw) {
         this.flush2d();
         this.tris += t.length / 9;
-        this.hw.tris(t, this.tex ? uv : null, t.length / 9, c, colors);
+        this.hw.tris(t, this.tex ? uv : null, t.length / 9, c, colors, light, lk, anim);
         return;
       }
       const m = this.m;
       const m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3], m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7], m8 = m[8], m9 = m[9], m10 = m[10], m11 = m[11];
       const tuv = this.tex ? uv : null;
+      if (light) {
+        const L = this.vl, ks = (anim ? 1 : lk) / 127.5, ka = lk / 127.5;
+        for (let i = 0, k = 0; i < t.length; i += 9, k++) {
+          if (anim) for (let q = 0; q < 9; q++) L[q] = light[k * 9 + q] * ks + anim[k * 9 + q] * ka;
+          else for (let q = 0; q < 9; q++) L[q] = light[k * 9 + q] * ks;
+          const ax = t[i], ay = t[i + 1], az = t[i + 2], bx = t[i + 3], by = t[i + 4], bz = t[i + 5], cx = t[i + 6], cy = t[i + 7], cz = t[i + 8];
+          this.triWorld(
+            m0 * ax + m1 * ay + m2 * az + m3, m4 * ax + m5 * ay + m6 * az + m7, m8 * ax + m9 * ay + m10 * az + m11,
+            m0 * bx + m1 * by + m2 * bz + m3, m4 * bx + m5 * by + m6 * bz + m7, m8 * bx + m9 * by + m10 * bz + m11,
+            m0 * cx + m1 * cy + m2 * cz + m3, m4 * cx + m5 * cy + m6 * cz + m7, m8 * cx + m9 * cy + m10 * cz + m11,
+            colors ? colors[k] : c, tuv, k * 6, null, L);
+        }
+        return;
+      }
       if (this.smooth && this.lighting) { this.drawSmooth(t, c, colors, tuv); return; }
       for (let i = 0, k = 0; i < t.length; i += 9, k++) {
         const ax = t[i], ay = t[i + 1], az = t[i + 2], bx = t[i + 3], by = t[i + 4], bz = t[i + 5], cx = t[i + 6], cy = t[i + 7], cz = t[i + 8];
@@ -832,12 +850,17 @@
 
     prim(name, c) { const p = this.prims[name]; this.drawTris(p.t, this.col(c, 63), null, p.uv); }
 
-    mkmesh(data, uvdata) {
+    // light (optional): 9 numbers per triangle, the r, g, b light of each corner (0 to 2), stored quantized (q / 127.5)
+    // anim (optional, needs light): the same for the light of an animated source, which glMesh's k multiplies
+    mkmesh(data, uvdata, lightdata, animdata) {
       if (!Array.isArray(data) || data.length % 10 !== 0 || data.length === 0) throw new Error('glMkMesh: expected groups of 10 numbers (x1,y1,z1,x2,y2,z2,x3,y3,z3,c)');
       const n = data.length / 10;
       if (n > MAX_MESH_TRIS) throw new Error('glMkMesh: too many triangles (max ' + MAX_MESH_TRIS + ')');
       if (this.meshes.length >= MAX_MESHES) throw new Error('glMkMesh: too many meshes (max ' + MAX_MESHES + ')');
-      const bytes = meshBytes(n, !!uvdata);
+      if (lightdata && lightdata.length !== n * 9) throw new Error(`glMkMesh: the light table must have 9 numbers per triangle (${n * 9}), it has ${lightdata.length}`);
+      if (animdata && !lightdata) throw new Error('glMkMesh: the animated light table needs a light table');
+      if (animdata && animdata.length !== n * 9) throw new Error(`glMkMesh: the animated light table must have 9 numbers per triangle (${n * 9}), it has ${animdata.length}`);
+      const bytes = meshBytes(n, !!uvdata, !!lightdata, !!animdata);
       if (this.vramUsed + bytes > VRAM_LIMIT) throw new Error(`glMkMesh: out of VRAM (${(this.vramUsed / 1048576).toFixed(1)} of 64 MB used, the mesh needs ${(bytes / 1048576).toFixed(1)} MB)`);
       const t = new Float32Array(n * 9), cols = new Int32Array(n);
       for (let i = 0; i < n; i++) {
@@ -849,18 +872,24 @@
         if (uvdata.length !== n * 6) throw new Error(`glMkMesh: the UV table must have 6 numbers per triangle (${n * 6}), it has ${uvdata.length}`);
         uv = Float32Array.from(uvdata, v => num(v, 0));
       }
-      this.meshes.push({ t, cols, uv });
+      const quant = (d) => d ? Uint8Array.from(d, v => Math.floor(Math.min(2, Math.max(0, num(v, 0))) * 127.5 + 0.5)) : null;
+      const light = quant(lightdata), anim = quant(animdata);
+      this.meshes.push({ t, cols, uv, light, anim });
       this.vramUsed += bytes;
       return this.meshes.length - 1;
     }
 
-    mesh(id, c) {
+    // k: brightness of a mesh with light per vertex (0 to 4, 1 by default), or of its animated light if it has one;
+    // other meshes ignore it
+    mesh(id, c, k) {
       const ms = this.meshes[num(id, -1) | 0];
       if (!ms) throw new Error('no such mesh: ' + id);
       // glModel meshes with a texture always use it (and then the previous one is restored)
       const prevTex = this.tex;
       if (ms.img) this.setTexture(ms.img);
-      if (typeof c === 'number') this.drawTris(ms.t, this.col(c, 63), null, ms.uv); else this.drawTris(ms.t, 0, ms.cols, ms.uv);
+      const lk = ms.light ? Math.max(0, Math.min(4, num(k, 1))) : 1;
+      if (typeof c === 'number') this.drawTris(ms.t, this.col(c, 63), null, ms.uv, ms.light, lk, ms.anim);
+      else this.drawTris(ms.t, 0, ms.cols, ms.uv, ms.light, lk, ms.anim);
       this.tex = prevTex;
     }
 
@@ -887,7 +916,8 @@
     // Triangle in world coordinates: lighting, camera, clipping and raster.
     // uv (optional): array with u,v in 0..1 of the three vertices starting at uo.
     // sn (glSmooth): world normals of the 3 corners (9 numbers), or nothing for flat shading.
-    triWorld(ax, ay, az, bx, by, bz, cx, cy, cz, c, uv, uo, sn) {
+    // lt (light per vertex): r, g, b light of the 3 corners (9 numbers); glLit, glLight, glAmbient and sn do not apply.
+    triWorld(ax, ay, az, bx, by, bz, cx, cy, cz, c, uv, uo, sn, lt) {
       const ux = bx - ax, uy = by - ay, uz = bz - az;
       const vx = cx - ax, vy = cy - ay, vz = cz - az;
       let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
@@ -909,6 +939,7 @@
       if (vaz < NEAR && vbz < NEAR && vcz < NEAR) return;
       if (this.fogOn && vaz > this.fogFar && vbz > this.fogFar && vcz > this.fogFar) return;
 
+      if (lt) { this.triLight(c, uv, uo, lt, vax, vay, vaz, vbx, vby, vbz, vcx, vcy, vcz); return; }
       if (sn && this.lighting) { this.triSmooth(ax, ay, az, bx, by, bz, cx, cy, cz, c, uv, uo, sn, back, vax, vay, vaz, vbx, vby, vbz, vcx, vcy, vcz); return; }
       // light and fog of the triangle
       let k = 1, ft = 0;
@@ -1150,6 +1181,192 @@
             }
           }
           x += n; w = w1n; ss = s1n; tt = t1n; pp = p1n; u0 = u1; v0 = v1; k0 = k1;
+        }
+      }
+    }
+
+    // Triangle with light per vertex (glMkMesh with a light table): like triSmooth, with three lights (r, g, b) per corner
+    // instead of one k. Fog per face. Untextured: the lights are interpolated in screen space; textured: with the same
+    // perspective correction as u, v.
+    triLight(c, uv, uo, lt, vax, vay, vaz, vbx, vby, vbz, vcx, vcy, vcz) {
+      let ft = 0;
+      if (this.fogOn) {
+        ft = ((vaz + vbz + vcz) / 3 - this.fogNear) / (this.fogFar - this.fogNear);
+        ft = ft < 0 ? 0 : ft > 1 ? 1 : ft;
+      }
+      const tex = uv ? this.tex : null;
+      this.tris++;
+      if (!tex && !(c >>> 24)) return;   // fully transparent: nothing is drawn
+      let ua = 0, va = 0, ub = 0, vb = 0, uc = 0, vc = 0;
+      if (tex) {
+        const su = tex.rw * tex.ru, sv = tex.rh * tex.rv;
+        ua = uv[uo] * su; va = uv[uo + 1] * sv; ub = uv[uo + 2] * su; vb = uv[uo + 3] * sv; uc = uv[uo + 4] * su; vc = uv[uo + 5] * sv;
+      }
+      const f = this.focal, hw = this.w / 2, hh = this.h / 2;
+      // vertices: x, y, w, then u*w, v*w, r*w, g*w, b*w (textured) or r, g, b (untextured)
+      const A = this.lvA || (this.lvA = new Float64Array(8)), B = this.lvB || (this.lvB = new Float64Array(8)), C = this.lvC || (this.lvC = new Float64Array(8));
+      const vtx = (o, x, y, z, u, v, r, g, b) => {
+        const w = 1 / z;
+        o[0] = hw + x * f * w; o[1] = hh - y * f * w; o[2] = w;
+        if (tex) { o[3] = u * w; o[4] = v * w; o[5] = r * w; o[6] = g * w; o[7] = b * w; } else { o[5] = r; o[6] = g; o[7] = b; }
+      };
+      if (vaz >= NEAR && vbz >= NEAR && vcz >= NEAR) {
+        vtx(A, vax, vay, vaz, ua, va, lt[0], lt[1], lt[2]);
+        vtx(B, vbx, vby, vbz, ub, vb, lt[3], lt[4], lt[5]);
+        vtx(C, vcx, vcy, vcz, uc, vc, lt[6], lt[7], lt[8]);
+        if (tex) this.rasterTexLight(A, B, C, tex, ft); else this.rasterLight(A, B, C, c, ft);
+        return;
+      }
+      // near-plane clipping, also interpolating u, v and the lights (in view space, like u, v)
+      const inV = [[vax, vay, vaz, ua, va, lt[0], lt[1], lt[2]], [vbx, vby, vbz, ub, vb, lt[3], lt[4], lt[5]], [vcx, vcy, vcz, uc, vc, lt[6], lt[7], lt[8]]];
+      const out = [];
+      for (let i = 0; i < 3; i++) {
+        const P = inV[i], Q = inV[(i + 1) % 3];
+        const ain = P[2] >= NEAR, bin = Q[2] >= NEAR;
+        if (ain) out.push(P);
+        if (ain !== bin) {
+          const t = (NEAR - P[2]) / (Q[2] - P[2]);
+          const o = []; for (let j = 0; j < 8; j++) o.push(P[j] + (Q[j] - P[j]) * t);
+          o[2] = NEAR;
+          out.push(o);
+        }
+      }
+      for (let i = 1; i + 1 < out.length; i++) {
+        const P = out[0], Q = out[i], S = out[i + 1];
+        vtx(A, P[0], P[1], P[2], P[3], P[4], P[5], P[6], P[7]);
+        vtx(B, Q[0], Q[1], Q[2], Q[3], Q[4], Q[5], Q[6], Q[7]);
+        vtx(C, S[0], S[1], S[2], S[3], S[4], S[5], S[6], S[7]);
+        if (tex) this.rasterTexLight(A, B, C, tex, ft); else this.rasterLight(A, B, C, c, ft);
+      }
+    }
+
+    // sorts 3 vertices (arrays) by y
+    static by3(a, b, c) {
+      let t;
+      if (b[1] < a[1]) { t = a; a = b; b = t; }
+      if (c[1] < a[1]) { t = a; a = c; c = t; }
+      if (c[1] < b[1]) { t = b; b = c; c = t; }
+      return [a, b, c];
+    }
+
+    // Untextured light per vertex: like rasterSmooth with three lights. Each pixel, per channel:
+    // v = base * L; v = min(255, v); v += (fog - v) * ft; truncated.
+    rasterLight(P0, P1, P2, c, ft) {
+      const [V0, V1, V2] = GPU.by3(P0, P1, P2);
+      const x0 = V0[0], y0 = V0[1], w0 = V0[2], x1 = V1[0], y1 = V1[1], w1 = V1[2], x2 = V2[0], y2 = V2[1], w2 = V2[2];
+      const W = this.w, H = this.h;
+      if (y2 < 0 || y0 >= H) return;
+      if (Math.max(x0, x1, x2) < 0 || Math.min(x0, x1, x2) >= W) return;
+      const dy02 = y2 - y0;
+      if (!(dy02 > 0)) return;
+      const r0 = V0[5], g0 = V0[6], b0 = V0[7], r1 = V1[5], g1 = V1[6], b1 = V1[7], r2 = V2[5], g2 = V2[6], b2 = V2[7];
+      const fb = this.fb, zb = this.zb, a = c >>> 24, opaque = a === 255, A = c & 0xFF000000;
+      const cr = c & 255, cg = (c >>> 8) & 255, cb = (c >>> 16) & 255, fr = this.fogR, fg = this.fogG, fbl = this.fogB;
+      const ys = Math.max(0, Math.ceil(y0 - 0.5)), ye = Math.min(H, Math.ceil(y2 - 0.5));
+      const dy01 = y1 - y0, dy12 = y2 - y1;
+      let t;
+      for (let y = ys; y < ye; y++) {
+        const yc = y + 0.5;
+        const ta = (yc - y0) / dy02;
+        let xa = x0 + (x2 - x0) * ta, wa = w0 + (w2 - w0) * ta, ra = r0 + (r2 - r0) * ta, ga = g0 + (g2 - g0) * ta, ba = b0 + (b2 - b0) * ta;
+        let xb, wb, rb, gb, bb;
+        if (yc < y1) { const s = dy01 > 0 ? (yc - y0) / dy01 : 0; xb = x0 + (x1 - x0) * s; wb = w0 + (w1 - w0) * s; rb = r0 + (r1 - r0) * s; gb = g0 + (g1 - g0) * s; bb = b0 + (b1 - b0) * s; }
+        else { const s = dy12 > 0 ? (yc - y1) / dy12 : 1; xb = x1 + (x2 - x1) * s; wb = w1 + (w2 - w1) * s; rb = r1 + (r2 - r1) * s; gb = g1 + (g2 - g1) * s; bb = b1 + (b2 - b1) * s; }
+        if (xa > xb) { t = xa; xa = xb; xb = t; t = wa; wa = wb; wb = t; t = ra; ra = rb; rb = t; t = ga; ga = gb; gb = t; t = ba; ba = bb; bb = t; }
+        let xs = Math.ceil(xa - 0.5), xe = Math.ceil(xb - 0.5);
+        if (xs < 0) xs = 0;
+        if (xe > W) xe = W;
+        if (xs >= xe) continue;
+        let i = y * W + xs;
+        const iend = y * W + xe;
+        const span = xb - xa;
+        const dw = span > 0 ? (wb - wa) / span : 0, dr = span > 0 ? (rb - ra) / span : 0, dg = span > 0 ? (gb - ga) / span : 0, db = span > 0 ? (bb - ba) / span : 0;
+        const off = xs + 0.5 - xa;
+        let w = wa + off * dw, kr = ra + off * dr, kg = ga + off * dg, kb = ba + off * db;
+        for (; i < iend; i++, w += dw, kr += dr, kg += dg, kb += db) {
+          if (w > zb[i]) {
+            zb[i] = w;
+            let r = cr * kr, g = cg * kg, b = cb * kb;
+            if (r > 255) r = 255; if (g > 255) g = 255; if (b > 255) b = 255;
+            r += (fr - r) * ft; g += (fg - g) * ft; b += (fbl - b) * ft;
+            const col = A | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+            fb[i] = opaque ? col : blend(fb[i], col, a);
+          }
+        }
+      }
+    }
+
+    // Textured light per vertex: like rasterTexSmooth with three lights, each carried as L*w and divided by w at the
+    // ends of each 16-pixel stretch. Each texel, per channel: v = texel * L; v = min(255, v); v += (fog - v) * ft; truncated.
+    rasterTexLight(P0, P1, P2, tex, FT) {
+      const [V0, V1, V2] = GPU.by3(P0, P1, P2);
+      const x0 = V0[0], y0 = V0[1], w0 = V0[2], x1 = V1[0], y1 = V1[1], w1 = V1[2], x2 = V2[0], y2 = V2[1], w2 = V2[2];
+      const W = this.w, H = this.h;
+      if (y2 < 0 || y0 >= H) return;
+      if (Math.max(x0, x1, x2) < 0 || Math.min(x0, x1, x2) >= W) return;
+      const dy02 = y2 - y0;
+      if (!(dy02 > 0)) return;
+      const fb = this.fb, zb = this.zb;
+      const px = tex.px, iw = tex.iw, rx = tex.rx, ry = tex.ry, rw = tex.rw, rh = tex.rh, pow2 = tex.pow2;
+      const fr = this.fogR, fg = this.fogG, fbl = this.fogB;
+      const mw = rw - 1, mh = rh - 1;
+      const ys = Math.max(0, Math.ceil(y0 - 0.5)), ye = Math.min(H, Math.ceil(y2 - 0.5));
+      const dy01 = y1 - y0, dy12 = y2 - y1;
+      // per vertex: s, t, r, g, b (all already multiplied by w)
+      const E = this.ltE || (this.ltE = new Float64Array(6)), F = this.ltF || (this.ltF = new Float64Array(6));
+      for (let y = ys; y < ye; y++) {
+        const yc = y + 0.5;
+        const ta = (yc - y0) / dy02;
+        let xa = x0 + (x2 - x0) * ta;
+        E[0] = w0 + (w2 - w0) * ta;
+        for (let j = 1; j < 6; j++) E[j] = V0[2 + j] + (V2[2 + j] - V0[2 + j]) * ta;
+        let xb;
+        if (yc < y1) {
+          const k = dy01 > 0 ? (yc - y0) / dy01 : 0;
+          xb = x0 + (x1 - x0) * k; F[0] = w0 + (w1 - w0) * k;
+          for (let j = 1; j < 6; j++) F[j] = V0[2 + j] + (V1[2 + j] - V0[2 + j]) * k;
+        } else {
+          const k = dy12 > 0 ? (yc - y1) / dy12 : 1;
+          xb = x1 + (x2 - x1) * k; F[0] = w1 + (w2 - w1) * k;
+          for (let j = 1; j < 6; j++) F[j] = V1[2 + j] + (V2[2 + j] - V1[2 + j]) * k;
+        }
+        let L = E, Rr = F;
+        if (xa > xb) { const q = xa; xa = xb; xb = q; L = F; Rr = E; }
+        let xs = Math.ceil(xa - 0.5), xe = Math.ceil(xb - 0.5);
+        if (xs < 0) xs = 0;
+        if (xe > W) xe = W;
+        if (xs >= xe) continue;
+        const span = xb - xa;
+        const inv = span > 0 ? 1 / span : 0;
+        const dw = (Rr[0] - L[0]) * inv, ds = (Rr[1] - L[1]) * inv, dq = (Rr[2] - L[2]) * inv;
+        const dpr = (Rr[3] - L[3]) * inv, dpg = (Rr[4] - L[4]) * inv, dpb = (Rr[5] - L[5]) * inv;
+        const off = xs + 0.5 - xa;
+        let w = L[0] + off * dw, ss = L[1] + off * ds, tt = L[2] + off * dq;
+        let pr = L[3] + off * dpr, pg = L[4] + off * dpg, pb = L[5] + off * dpb;
+        let i = y * W + xs;
+        let u0 = ss / w, v0 = tt / w, kr0 = pr / w, kg0 = pg / w, kb0 = pb / w;
+        for (let x = xs; x < xe;) {
+          const n = Math.min(16, xe - x);
+          const w1n = w + dw * n, s1n = ss + ds * n, t1n = tt + dq * n, r1n = pr + dpr * n, g1n = pg + dpg * n, b1n = pb + dpb * n;
+          const u1 = s1n / w1n, v1 = t1n / w1n, kr1 = r1n / w1n, kg1 = g1n / w1n, kb1 = b1n / w1n;
+          const du = (u1 - u0) / n, dv = (v1 - v0) / n, dkr = (kr1 - kr0) / n, dkg = (kg1 - kg0) / n, dkb = (kb1 - kb0) / n;
+          let u = u0, v = v0, kr = kr0, kg = kg0, kb = kb0, ww = w;
+          for (let e = i + n; i < e; i++, u += du, v += dv, kr += dkr, kg += dkg, kb += dkb, ww += dw) {
+            if (ww > zb[i]) {
+              let tu = Math.floor(u), tv = Math.floor(v);
+              if (pow2) { tu &= mw; tv &= mh; } else { tu %= rw; if (tu < 0) tu += rw; tv %= rh; if (tv < 0) tv += rh; }
+              const c = px[(ry + tv) * iw + rx + tu];
+              const a = c >>> 24;
+              if (!a) continue;
+              let r = (c & 255) * kr, g = ((c >>> 8) & 255) * kg, b = ((c >>> 16) & 255) * kb;
+              if (r > 255) r = 255; if (g > 255) g = 255; if (b > 255) b = 255;
+              r += (fr - r) * FT; g += (fg - g) * FT; b += (fbl - b) * FT;
+              const lit = (c & 0xFF000000) | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+              zb[i] = ww;
+              fb[i] = a === 255 ? lit : blend(fb[i], lit, a);
+            }
+          }
+          x += n; w = w1n; ss = s1n; tt = t1n; pr = r1n; pg = g1n; pb = b1n; u0 = u1; v0 = v1; kr0 = kr1; kg0 = kg1; kb0 = kb1;
         }
       }
     }
